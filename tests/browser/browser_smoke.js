@@ -72,18 +72,15 @@ async (page) => {
       for (const el of document.querySelectorAll('button, input, textarea, select, [tabindex]')) {
         if (!el.getClientRects().length || el.disabled || el.closest('[hidden]') || el.classList.contains('native-select')) continue;
         el.focus({preventScroll: true});
-        const css = getComputedStyle(el.closest(".combo") || el);
-        if (el.classList.contains('window-dot')) {
-          if (css.outlineStyle !== 'none') throw new Error('Window dot must not have a focus outline');
-          continue;
-        }
+        const painted = el.id === 'content' ? el.closest('.glass') : el.closest('.combo') || el;
+        const css = getComputedStyle(painted);
         if (el.matches(':focus-visible')) styles.push({id: el.id || el.className, color: css.outlineColor, width: css.outlineWidth, style: css.outlineStyle, offset: css.outlineOffset});
       }
       return styles;
     });
   }
   const popupFocus = await focusStyles();
-  check(popupFocus.length > 5 && popupFocus.every(s => s.style === 'none' && parseFloat(s.width) === 0), 'Popup: focus has no outline');
+  check(popupFocus.length > 5 && popupFocus.every(s => s.style === 'none'), 'Popup: light keyboard focus keeps controls borderless');
 
   async function checkHelp() {
     const state = await page.evaluate(async () => {
@@ -192,6 +189,7 @@ async (page) => {
       saves.push(payload);
       return Promise.resolve({ hotkey: payload.hotkey, shotHotkey: payload.shotHotkey, hotkeyError: "", shotHotkeyError: "" });
     } } };
+    intextSettings.apply({});
     const model = document.querySelector("#model");
     model.value = " m ";
     model.dispatchEvent(new Event("change", { bubbles: true }));
@@ -254,7 +252,7 @@ async (page) => {
   });
   Object.entries(reasoning).forEach(([key,value]) => check(value, "Reasoning: " + key));
   const settingsFocus = await focusStyles();
-  check(settingsFocus.length > 15 && settingsFocus.every(s => s.style === 'none'), 'Settings: focus has no outline');
+  check(settingsFocus.length > 15 && settingsFocus.every(s => s.style === 'none'), 'Settings: light keyboard focus keeps controls borderless');
   const settingsHelp = await checkHelp();
   await page.setViewportSize({width:248,height:160});
   await page.goto(base + 'tray-menu.html');
@@ -262,16 +260,17 @@ async (page) => {
     const actions = [];
     window.pywebview = {api:{activate(action) {actions.push(action);return Promise.resolve({startup:true});},hide(){actions.push('hide');}}};
     intextTray.open({startup:false,openSide:"right"});
+    const initialFocus = document.activeElement.dataset.action === 'input';
     const option = document.querySelector('[data-action="startup"]');
     const defaultOff = option.getAttribute('aria-checked') === 'false';
     option.click();
     await Promise.resolve(); await Promise.resolve();
     const toggled = option.getAttribute('aria-checked') === 'true' && actions.includes('startup');
     document.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));
-    const keyboardMenu = document.activeElement.dataset.action === 'input';
+    const keyboardMenu = document.activeElement.dataset.action === 'startup';
     document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
     const menu = document.querySelector('.menu').getBoundingClientRect();
-    return {defaultOff,toggled,keyboardMenu,escCloses:actions.includes('hide'),
+    return {defaultOff,toggled,initialFocus,keyboardMenu,escCloses:actions.includes('hide'),
       exactActions:[...document.querySelectorAll('[data-action]')].map(el=>el.dataset.action).join(',')==='input,startup,quit',
       fits:menu.left>=0&&menu.top>=0&&menu.right<=innerWidth&&menu.bottom<=innerHeight};
   });

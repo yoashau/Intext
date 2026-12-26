@@ -7,7 +7,7 @@ from pathlib import Path
 
 MODELS = {
     "ch_PP-OCRv5_det_mobile.onnx": ("PP-OCRv5/det", "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae"),
-    "ch_PP-OCRv5_rec_server.onnx": ("PP-OCRv5/rec", "e09385400eaaaef34ceff54aeb7c4f0f1fe014c27fa8b9905d4709b65746562a"),
+    "ch_PP-OCRv5_rec_mobile.onnx": ("PP-OCRv5/rec", "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5"),
     "ch_ppocr_mobile_v2.0_cls_mobile.onnx": ("PP-OCRv4/cls", "e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c"),
     "latin_PP-OCRv5_rec_mobile.onnx": ("PP-OCRv5/rec", "b20bd37c168a570f583afbc8cd7925603890efbcdc000a59e22c269d160b5f5a"),
     "korean_PP-OCRv5_rec_mobile.onnx": ("PP-OCRv5/rec", "cd6e2ea50f6943ca7271eb8c56a877a5a90720b7047fe9c41a2e541a25773c9b"),

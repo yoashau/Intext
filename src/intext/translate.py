@@ -143,13 +143,26 @@ def _visible_part(item: object) -> str | None:
 def extract_chat_text(payload: object) -> str:
     if not isinstance(payload, dict):
         raise TranslationError("模型返回的内容无法读取")
-    try:
-        choice = payload["choices"][0]
-        content = choice["message"]["content"]
-    except (KeyError, IndexError, TypeError) as exc:
-        raise TranslationError("模型返回的内容无法读取") from exc
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        error = payload.get("error")
+        if isinstance(error, dict) and isinstance(error.get("message"), str) and error["message"].strip():
+            from .http_client import _redact_secret
+
+            compact = " ".join(_redact_secret(error["message"]).split())
+            if len(compact) > 180:
+                compact = compact[:180] + "…"
+            raise TranslationError(f"模型请求失败：{compact}")
+        raise TranslationError("模型返回的内容无法读取")
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        raise TranslationError("模型返回的内容无法读取")
     if choice.get("finish_reason") == "length":
         raise TranslationError("译文未完成：已达到输出长度限制。请提高最大长度或关闭该参数后再译。")
+    try:
+        content = choice["message"]["content"]
+    except (KeyError, TypeError) as exc:
+        raise TranslationError("模型返回的内容无法读取") from exc
     if isinstance(content, list):
         parts: list[str] = []
         for item in content:

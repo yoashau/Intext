@@ -1,6 +1,5 @@
 let pinned = false;
 let appliedSeq = -1;
-let copyTimer = 0;
 const panel = document.getElementById("panel");
 const result = document.getElementById("result");
 const source = document.getElementById("source");
@@ -15,10 +14,14 @@ const editNote = document.getElementById("edit-note");
 const copyButton = document.getElementById("copy");
 const retryButton = document.getElementById("retry");
 const pinButton = document.getElementById("pin");
-const announcement = document.getElementById("announcement");
-document.getElementById("swap").append(window.intextControls.languageArrow(true));
+const swapButton = document.getElementById("swap");
+const { announce, bindCopy, bindReadingFocus, languageArrow, moveFocus, showModel } = window.intextControls;
+const resetCopy = bindCopy(copyButton, () => result.dataset.raw || "");
+const updateReadingFocus = bindReadingFocus(panel, () => result.hidden ? input : result);
+swapButton.append(languageArrow(true));
 const languages = { auto: "自动", zh: "简体中文", en: "英语", ja: "日语", ko: "韩语", fr: "法语", de: "德语", es: "西班牙语", ru: "俄语" };
 let sourceCode = "auto", targetCode = "zh", inputMode = false, submitting = false;
+let submitGuardTimer = 0, pendingSubmitSeq = -1;
 let editingSource = false, editSnapshot = null, lastState = null, languageSync = false, standaloneDraft = "";
 let menuAnchor = null, sourcePointer = null;
 
@@ -30,8 +33,12 @@ function updateEditNote() {
 
 function sizeInput() {
   if (!inputMode) { input.style.removeProperty("height"); return; }
+  const contentScroll = content.scrollTop;
+  const inputScroll = input.scrollTop;
   input.style.height = "0px";
   input.style.height = Math.min(152, input.scrollHeight) + "px";
+  if (content.scrollTop !== contentScroll) content.scrollTop = contentScroll;
+  if (input.scrollTop !== inputScroll) input.scrollTop = inputScroll;
 }
 
 function keepEditorVisible() {
@@ -65,8 +72,13 @@ function syncEditor() {
   submitButton.hidden = !inputMode;
   cancelEditButton.hidden = !editingSource;
   document.getElementById('shot-image').hidden = standalone || !(lastState && lastState.image);
-  document.getElementById("swap").disabled = inputMode || !lastState || !lastState.result ||
+  swapButton.disabled = inputMode || !lastState || !lastState.result ||
     lastState.status === "正在翻译" || lastState.status === "正在识别";
+  const reverseMenu = !swapButton.disabled && sourceCode === "auto";
+  for (const [attr, value] of [["aria-haspopup", "listbox"], ["aria-controls", "languages"], ["aria-expanded", "false"]]) {
+    if (reverseMenu) swapButton.setAttribute(attr, value);
+    else swapButton.removeAttribute(attr);
+  }
   validateInput();
   sizeInput();
 }
@@ -107,22 +119,42 @@ function setSubmitState(state) {
 async function submitInput() {
   if (submitting || languageSync || !validateInput()) return;
   const seq = appliedSeq;
+  const restoreFocus = document.activeElement === submitButton;
   submitting = true;
   setSubmitState("busy");
+  announce("");
   validateInput();
   let failed = false;
+  let waitingForSeq = false;
   try {
     const bridge = window.pywebview && window.pywebview.api;
     if (!bridge || typeof bridge.submit_text !== "function") throw new Error("bridge unavailable");
-    if (await api("submit_text", input.value, seq) === false) throw new Error("submission not started");
+    const res = await api("submit_text", input.value, seq);
+    if (res === false) throw new Error("submission not started");
+    if (typeof res === "number" && res > appliedSeq) {
+      waitingForSeq = true;
+      pendingSubmitSeq = res;
+      clearTimeout(submitGuardTimer);
+      submitGuardTimer = setTimeout(() => {
+        if (pendingSubmitSeq === res && submitting) {
+          pendingSubmitSeq = -1;
+          submitting = false;
+          setSubmitState("ready");
+          validateInput();
+        }
+      }, 1500);
+    }
   } catch (error) {
     failed = true;
   } finally {
-    if (seq === appliedSeq && inputMode) {
+    if (!waitingForSeq && seq === appliedSeq && inputMode) {
       submitting = false;
       setSubmitState(failed ? "failed" : "ready");
-      announcement.textContent = failed ? "提交失败，请重试" : "";
       validateInput();
+      if (failed) {
+        announce("提交失败，请重试", true);
+        if (restoreFocus && document.activeElement === document.body) submitButton.focus({ preventScroll: true });
+      }
     }
   }
 }
@@ -141,9 +173,9 @@ function showLanguageCodes() {
   }
 }
 
-function chooseLanguage(kind, anchor) {
+function chooseLanguage(kind, anchor, key) {
   if (languageSync || submitting) return;
-  if (!menu.hidden && menuAnchor === anchor) { closeLanguages(); return; }
+  if (!menu.hidden && menuAnchor === anchor && !key) { closeLanguages(); return; }
   closeLanguages();
   menuAnchor = anchor;
   anchor.setAttribute("aria-expanded", "true");
@@ -179,13 +211,15 @@ function chooseLanguage(kind, anchor) {
             if (!editingSource || editSnapshot !== snapshot) return;
             sourceCode = previous.source; targetCode = previous.target;
             showLanguageCodes();
-            announcement.textContent = "语言设置失败，请重试";
+            announce("语言设置失败，请重试", true);
           };
           try {
             const pending = api("set_languages", {...next, editing: true, editSeq: appliedSeq});
             if (!pending) throw new Error("bridge unavailable");
-            Promise.resolve(pending).then(ok => { if (ok === false) throw new Error("stale edit"); })
-              .catch(failed).finally(() => { languageSync = false; validateInput(); });
+            Promise.resolve(pending).then(res => {
+              if (res === false) throw new Error("stale edit");
+              if (typeof res === "number" && res > appliedSeq) appliedSeq = res;
+            }).catch(failed).finally(() => { languageSync = false; validateInput(); });
           } catch (_) {
             failed();
             languageSync = false;
@@ -207,7 +241,7 @@ function chooseLanguage(kind, anchor) {
       if (event.key === "Tab") {
         event.preventDefault();
         closeLanguages();
-        window.intextControls.moveFocus(anchor, event.shiftKey);
+        moveFocus(anchor, event.shiftKey);
       }
     });
     menu.append(item);
@@ -215,28 +249,19 @@ function chooseLanguage(kind, anchor) {
   const rect = anchor.getBoundingClientRect();
   menu.style.left = Math.max(8, Math.min(rect.left, innerWidth - 150)) + "px";
   menu.style.top = (rect.bottom + 5) + "px";
-  menu.style.maxHeight = Math.max(40, innerHeight - rect.bottom - 13) + "px";
   menu.hidden = false;
+  // Rest on a whole row; a persistent thumb indicates the rest of the list.
+  const box = getComputedStyle(menu);
+  const edges = parseFloat(box.paddingTop) + parseFloat(box.paddingBottom) +
+    parseFloat(box.borderTopWidth) + parseFloat(box.borderBottomWidth);
+  const row = menu.firstElementChild.offsetHeight;
+  const room = Math.max(0, innerHeight - rect.bottom - 13);
+  menu.style.maxHeight = Math.min(room, edges + row * Math.max(1, Math.floor((room - edges) / row))) + "px";
+  menu.scrollTop = 0;
   const selected = menu.querySelector('[aria-selected="true"]') || menu.firstElementChild;
-  selected.focus({ preventScroll: true });
-  selected.scrollIntoView({ block: "nearest" });
-}
-
-function resetCopy() {
-  clearTimeout(copyTimer);
-  copyButton.classList.remove("is-copied", "is-copy-failed");
-  copyButton.setAttribute("aria-label", "复制");
-  copyButton.dataset.tooltip = "复制";
-}
-
-function copyFeedback(success) {
-  resetCopy();
-  copyButton.classList.add(success ? "is-copied" : "is-copy-failed");
-  const message = success ? "已复制" : "复制失败，请重试";
-  copyButton.setAttribute("aria-label", message);
-  copyButton.dataset.tooltip = message;
-  announcement.textContent = message;
-  copyTimer = setTimeout(resetCopy, success ? 1400 : 2500);
+  const active = key === "End" ? menu.lastElementChild : key === "Home" ? menu.firstElementChild : selected;
+  active.focus({ preventScroll: true });
+  active.scrollIntoView({ block: "nearest" });
 }
 
 function syncPin() {
@@ -263,6 +288,9 @@ window.intext = {
     inputMode = state.mode === "input" || editingSource;
     lastState = state;
     if (!(submitting && sameSequence && inputMode)) {
+      clearTimeout(submitGuardTimer);
+      submitGuardTimer = 0;
+      pendingSubmitSeq = -1;
       submitting = false;
       setSubmitState("ready");
     }
@@ -274,7 +302,11 @@ window.intext = {
     document.getElementById("to").textContent = state.to || "";
     document.getElementById("from").setAttribute("aria-label", "原文语言：" + (state.from || "自动"));
     document.getElementById("to").setAttribute("aria-label", "译文语言：" + (state.to || ""));
-    window.intextMarkdown.render(source, state.source || "");
+    const rawSource = state.source || "";
+    if (source.dataset.raw !== rawSource) {
+      source.dataset.raw = rawSource;
+      source.textContent = rawSource;
+    }
     const canEditSource = !!state.source && !(state.shot && state.image && state.source === "图片直译");
     if (canEditSource) {
       source.dataset.editable = "true";
@@ -292,9 +324,7 @@ window.intext = {
     }
     else shotImage.removeAttribute('src');
     source.lang = state.sourceLang || "";
-    const modelButton = document.getElementById("model");
-    modelButton.textContent = state.model || "设置模型";
-    modelButton.dataset.tooltip = state.model || "请求设置";
+    showModel(document.getElementById("model"), state.model);
     result.lang = state.resultLang || "";
     const busy = state.status === "正在翻译" || state.status === "正在识别";
     const normal = !state.status || state.status === "输入翻译";
@@ -305,7 +335,7 @@ window.intext = {
     // failures, and keep the full error behind the help control.
     tip.textContent = failure ? message : "";
     help.hidden = !failure;
-    announcement.textContent = normal ? "" : message;
+    announce(state.result && normal ? "翻译完成" : normal ? "" : message);
     panel.setAttribute("aria-busy", busy ? "true" : "false");
     retryButton.classList.toggle("is-busy", busy);
     document.getElementById("retry").disabled = busy || (!state.source && !state.shot);
@@ -328,6 +358,7 @@ window.intext = {
     if (editingSource && document.activeElement === input) keepEditorVisible();
     if (inputMode && !editingSource && (!wasInput || state.enter)) input.focus({ preventScroll: true });
     if (changed && !editingSource) content.scrollTop = 0;
+    updateReadingFocus();
   }
 };
 
@@ -348,26 +379,26 @@ panel.addEventListener("click", function (event) {
 document.getElementById("retry").addEventListener("click", function () { api("retry"); });
 document.getElementById("dismiss").addEventListener("click", function () { api("hide"); });
 document.getElementById("model").addEventListener("click", function () { api("open_settings"); });
-document.getElementById("copy").addEventListener("click", async function () {
-  if (!result.textContent.trim()) return;
-  const seq = appliedSeq;
-  try {
-    const copied = await api("copy_text", result.dataset.raw || result.textContent);
-    if (seq === appliedSeq) copyFeedback(!!copied);
-  } catch (error) { if (seq === appliedSeq) copyFeedback(false); }
-});
 document.getElementById("pin").addEventListener("click", function () {
   pinned = !pinned;
   syncPin();
   api("set_pinned", pinned);
 });
-document.getElementById("swap").addEventListener("click", function () {
+swapButton.addEventListener("click", function () {
   if (sourceCode === "auto") chooseLanguage("reverse", this);
   else api("swap");
 });
-["from", "to"].forEach(function (id) {
-  document.getElementById(id).addEventListener("click", function () { chooseLanguage(id === "from" ? "source" : "target", this); });
-});
+for (const [id, kind] of [["from", "source"], ["to", "target"], ["swap", "reverse"]]) {
+  const button = document.getElementById(id);
+  if (kind !== "reverse") button.addEventListener("click", () => chooseLanguage(kind, button));
+  button.addEventListener("keydown", event => {
+    if (event.isComposing || event.keyCode === 229 || event.defaultPrevented ||
+        !["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) ||
+        (kind === "reverse" && sourceCode !== "auto")) return;
+    event.preventDefault();
+    chooseLanguage(kind, button, event.key);
+  });
+}
 source.addEventListener("pointerdown", function (event) {
   if (event.button === 0) sourcePointer = {id: event.pointerId, x: event.clientX, y: event.clientY, moved: false};
 });
@@ -378,6 +409,12 @@ document.addEventListener("pointermove", function (event) {
 document.addEventListener("pointercancel", function (event) {
   if (sourcePointer && event.pointerId === sourcePointer.id) sourcePointer = null;
 });
+document.addEventListener("pointerup", function (event) {
+  if (sourcePointer && event.pointerId === sourcePointer.id) {
+    const pointer = sourcePointer;
+    setTimeout(function () { if (sourcePointer === pointer) sourcePointer = null; }, 0);
+  }
+}, {passive: true});
 source.addEventListener("click", function (event) {
   if (event.button !== 0 || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
   const gesture = sourcePointer; sourcePointer = null;
@@ -389,14 +426,13 @@ source.addEventListener("click", function (event) {
   if (caret && source.contains(caret.startContainer)) {
     const range = document.createRange();
     range.selectNodeContents(source); range.setEnd(caret.startContainer, caret.startOffset);
-    const before = range.toString();
-    if ((source.dataset.raw || "").startsWith(before)) offset = before.length;
+    offset = range.toString().length;
   }
   editSource(offset);
 });
 source.addEventListener("keydown", function (event) {
   if (event.target !== source || event.isComposing || event.keyCode === 229) return;
-  if (event.key === "Enter" || event.key === "F2") { event.preventDefault(); editSource(); }
+  if (["Enter", "F2", " "].includes(event.key)) { event.preventDefault(); editSource(); }
 });
 input.addEventListener("input", function () {
   if (inputMode && !editingSource) standaloneDraft = input.value;
@@ -439,4 +475,4 @@ document.addEventListener("pointerdown", function (event) {
 });
 if (window.intextScroll) window.intextScroll.mount(content, { inset: 0, size: 4, endInset: 22, fade: true });
 if (window.intextScroll) window.intextScroll.mount(input, { inset: 0, size: 4, endInset: 4, fade: true });
-if (window.intextScroll) window.intextScroll.mount(menu, { inset: 3, size: 3, endInset: 8, layer: 70 });
+if (window.intextScroll) window.intextScroll.mount(menu, { inset: 3, size: 3, endInset: 8, layer: 70, persistent: true });

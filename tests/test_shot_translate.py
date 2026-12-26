@@ -197,3 +197,15 @@ class ShotTranslationTests(unittest.TestCase):
         body = request_preview("vision", "en", "zh", {}, kind="shot", shot_input="image", shot_display="overlay")
         self.assertEqual(body["messages"][1]["content"][1]["type"], "image_url")
         self.assertNotIn("temperature", body)
+
+    def test_parse_regions_accepts_single_line_fenced_json(self):
+        result = parse_regions('```{"regions":[{"id":0,"text":"标题"},{"id":1,"text":"A = 42"}]}```', self.page)
+        self.assertEqual(result, {0: "标题", 1: "A = 42"})
+
+    def test_ocr_popup_enforces_max_text_chars(self):
+        from intext.translate import MAX_TEXT_CHARS
+
+        huge = OcrPage((TextRegion(0, "a" * (MAX_TEXT_CHARS + 1), ((0, 0), (10, 0), (10, 10), (0, 10))),))
+        with self.assertRaisesRegex(TranslationError, "识别文字过长"):
+            translate_shot(self.shot, provider=self.provider, cache=self.cache,
+                           input_mode="ocr", display="popup", page=huge)

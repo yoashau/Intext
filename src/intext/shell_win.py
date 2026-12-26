@@ -15,9 +15,9 @@ from ctypes import wintypes
 from .platform_win import destroy_icon, parse_hotkey, small_icon_size
 from .tray_icon import load_tray_icon
 
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
-shell32 = ctypes.windll.shell32
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
 LRESULT = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
@@ -27,7 +27,11 @@ WM_CLOSE = 0x0010
 WM_NULL = 0x0000
 WM_COMMAND = 0x0111
 WM_SETTINGCHANGE = 0x001A
+WM_DISPLAYCHANGE = 0x007E
+WM_DPICHANGED = 0x02E0
 WM_THEMECHANGED = 0x031A
+_THEME_SETTINGS = frozenset({"ImmersiveColorSet", "WindowsThemeElement", "HighContrast", "Policy", "WindowMetrics"})
+_NETWORK_SETTINGS = frozenset({"InternetSettings", "Environment"})
 WM_LBUTTONUP = 0x0202
 WM_RBUTTONUP = 0x0205
 WM_CONTEXTMENU = 0x007B
@@ -120,8 +124,10 @@ def _bind() -> None:
     user32.KillTimer.restype = wintypes.BOOL
     user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
     user32.RegisterWindowMessageW.restype = wintypes.UINT
-    # Do not rebind GetCursorPos here. A second POINT type makes the popup
-    # path raise ArgumentError after this module is imported.
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
     shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
     shell32.Shell_NotifyIconW.restype = wintypes.BOOL
     kernel32.GetLastError.restype = wintypes.DWORD
@@ -145,6 +151,7 @@ class Shell:
         on_theme: Callable[[], None] | None = None,
         on_hotkeys: Callable[[dict], None] | None = None,
         on_outside_click: Callable[[int, int], None] | None = None,
+        on_network_change: Callable[[], None] | None = None,
     ) -> None:
         self.hotkey = hotkey
         self.shot_hotkey = shot_hotkey
@@ -158,6 +165,7 @@ class Shell:
         self.on_theme = on_theme
         self.on_hotkeys = on_hotkeys
         self.on_outside_click = on_outside_click
+        self.on_network_change = on_network_change
         self._lock = threading.Lock()
         self._rebind = None
         self._shot_ready = False
@@ -208,7 +216,7 @@ class Shell:
         if not self.hwnd:
             raise OSError("无法创建托盘窗口")
         self._add_icon()
-        user32.SetTimer(self.hwnd, ID_ICON_CHECK, 3000, None)
+        user32.SetTimer(self.hwnd, ID_ICON_CHECK, 30000, None)
         self._register()
         self._update_outside_watch()
         message = wintypes.MSG()
@@ -298,10 +306,26 @@ class Shell:
     def _swap_hotkeys(self, hotkey: str, shot_hotkey: str) -> dict[str, str]:
         # Keep the shortcut the user chose. Reverting would make the box show a
         # working key while the failure belonged to the one they just set.
+        previous_hotkey = self.hotkey
         self.hotkey = hotkey
         self.shot_hotkey = shot_hotkey
         self._register()
+        if self.hotkey != previous_hotkey and self.tip.startswith("Intext  "):
+            from .hotkey import display_hotkey
+
+            self.tip = ("Intext  " + display_hotkey(self.hotkey))[:127]
+            self._update_tip()
         return self.errors()
+
+    def _update_tip(self) -> None:
+        if not self.hwnd:
+            return
+        self._nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        self._nid.hWnd = self.hwnd
+        self._nid.uID = 1
+        self._nid.uFlags = NIF_TIP | NIF_SHOWTIP
+        self._nid.szTip = self.tip[:127]
+        shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self._nid))
 
     def _ensure_hotkey(self, ident: int, spec: str, kind: str) -> tuple[str, int]:
         registered = self._registered_hotkey if kind == "hotkey" else self._registered_shot
@@ -337,7 +361,7 @@ class Shell:
             return "注册失败", 0
         if user32.RegisterHotKey(self.hwnd, ident, modifiers, vk):
             return "", 0
-        code = int(kernel32.GetLastError())
+        code = int(ctypes.get_last_error())
         return registration_failure(code), code
 
     def _commit_registration(self) -> None:
@@ -467,7 +491,6 @@ class Shell:
                 from .config import log_error
                 from .platform_win import allow_foreground
 
-                log_error(f"wm-hotkey {int(wparam)}")
                 try:
                     allow_foreground()
                 except Exception:
@@ -483,10 +506,22 @@ class Shell:
             if message == WM_OPEN:
                 self.on_open()
                 return 0
-            if message in (WM_SETTINGCHANGE, WM_THEMECHANGED):
+            if message in (WM_DISPLAYCHANGE, WM_DPICHANGED):
+                self._replace_icon()
+                return 0
+            if message == WM_THEMECHANGED:
                 self._replace_icon()
                 if self.on_theme is not None:
                     self.on_theme()
+                return 0
+            if message == WM_SETTINGCHANGE:
+                setting = ctypes.wstring_at(lparam) if lparam else ""
+                if not setting or setting in _THEME_SETTINGS:
+                    self._replace_icon()
+                    if self.on_theme is not None:
+                        self.on_theme()
+                if (not setting or setting in _NETWORK_SETTINGS) and self.on_network_change is not None:
+                    self.on_network_change()
                 return 0
             if message == WM_DESTROY:
                 user32.PostQuitMessage(0)

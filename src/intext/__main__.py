@@ -47,6 +47,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         finally:
             app._http.close()
+            close_cache = getattr(app.cache, "close", None)
+            if callable(close_cache):
+                close_cache()
         print(result.text)
         return 0
 
@@ -100,8 +103,8 @@ def _check() -> int:
         "vendor/katex/katex.min.js", "vendor/katex/katex.min.css",
         "vendor/katex/fonts/KaTeX_Main-Regular.woff2",
         "icons/intext.ico", "icons/intext-on-dark.ico",
-        "icons/mark.png", "icons/mark-light.png",
-        "ocr/ch_PP-OCRv5_det_mobile.onnx", "ocr/ch_PP-OCRv5_rec_server.onnx",
+        "icons/mark.png", "icons/mark-light.png", "icons/mark-mask.css",
+        "ocr/ch_PP-OCRv5_det_mobile.onnx", "ocr/ch_PP-OCRv5_rec_mobile.onnx",
     )
     missing = [name for name in required if not (assets / name).is_file()]
     if missing:

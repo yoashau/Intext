@@ -94,6 +94,7 @@ class AppTests(unittest.TestCase):
         self.assertIn('show', self.calls)
 
     def test_older_queued_settings_visibility_cannot_override_a_reopen(self):
+        self.app._popup.native.Visible = False
         self.app._settings_window = SimpleNamespace(native=SimpleNamespace(Visible=True))
         queue = []
         self.app._on_ui = lambda _window, callback: queue.append(callback)
@@ -579,6 +580,94 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.app._gen, generation)
         request.check()
         worker.check()
+
+    def test_theme_refresh_updates_icons_and_settings_frame(self):
+        with patch.object(self.app, "refresh_icons") as icons, patch.object(self.app, "_shape_settings") as shape:
+            self.app.refresh_theme()
+        icons.assert_called_once_with()
+        shape.assert_called_once_with()
+
+    def test_quit_closes_tiered_cache(self):
+        self.app._popup.destroy = Mock()
+        with patch.object(self.app.cache, "close") as close_cache:
+            self.app.quit()
+        close_cache.assert_called_once_with()
+        self.app._popup.destroy.assert_called_once_with()
+
+    def test_cancelled_screenshot_preserves_pinned_popup_position(self):
+        self.app._pinned = True
+        self.app._popup_placed = True
+        self.app._popup_state = self.app._result_state("hello", "你好")
+        self.calls.clear()
+        platform = SimpleNamespace(hide_owned_window=lambda _: None, window_visible=lambda _: True)
+        capture = SimpleNamespace(capture_shot=lambda: None)
+        with patch.dict(sys.modules, {"intext.platform_win": platform, "intext.capture_win": capture}):
+            self.app.on_shot()
+        self.assertNotIn("move", self.calls)
+        self.assertIn("script", self.calls)
+
+    def test_set_languages_editing_returns_new_generation(self):
+        self.app._last_text = "hello"
+        self.app._popup_state = self.app._result_state("hello", "你好")
+        old_gen = self.app._gen
+        returned = self.app.set_languages({"source": "en", "target": "ja", "editing": True, "editSeq": old_gen})
+        self.assertIs(type(returned), int)
+        self.assertEqual(returned, self.app._gen)
+        self.assertGreater(returned, old_gen)
+        self.assertEqual(self.app._popup_state["seq"], returned)
+
+    def test_set_languages_and_swap_use_cached_result_without_spawning_thread(self):
+        self.app._last_text = "hello"
+        self.app.cache.put(self.app._text_request_key("hello")[0], "你好")
+        self.app.settings.target = "ja"
+        self.app.cache.put(self.app._text_request_key("hello")[0], "こんにちは")
+        self.app.settings.target = "zh"
+        with patch("intext.app.threading.Thread") as worker:
+            self.app.set_languages({"source": "en", "target": "ja"})
+        worker.assert_not_called()
+        self.assertEqual(self.app._popup_state["result"], "こんにちは")
+
+        self.app.settings.source, self.app.settings.target = "en", "zh"
+        self.app._popup_state = self.app._result_state("hello", "你好")
+        self.app.settings.source, self.app.settings.target = "zh", "en"
+        self.app.cache.put(self.app._text_request_key("你好")[0], "hello")
+        self.app.settings.source, self.app.settings.target = "en", "zh"
+        with patch("intext.app.threading.Thread") as worker:
+            self.app.swap()
+        worker.assert_not_called()
+        self.assertEqual(self.app._popup_state["result"], "hello")
+
+    def test_finish_shot_reuses_ocr_page_within_same_model_family(self):
+        from intext.screenshot import OcrPage, Screenshot, Selection, TextRegion
+
+        shot = Screenshot(b"png", Selection((0, 0, 100, 40), ()))
+        page = OcrPage((TextRegion(0, "Hello", ((0, 0), (80, 0), (80, 20), (0, 20))),))
+        self.app._shot_page = ("ch", page)
+        settings = Settings(model="m", source="en", target="zh", shot_input="ocr", shot_display="popup")
+        provider = SimpleNamespace(model="m", source="en", target="zh", endpoint="test", optional_fields={}, complete=lambda _: "你好")
+        with patch("intext.ocr.recognize") as recognize, patch("intext.app.OpenAICompatibleProvider", return_value=provider):
+            self.app._finish_shot(shot, 0, settings)
+        recognize.assert_not_called()
+        self.assertEqual(self.app._popup_state["result"], "你好")
+
+    def test_hide_shot_release_clears_image_state(self):
+        self.app._last_shot = object()
+        self.app._shot_page = ("ch", object())
+        self.app._shot_state = {"seq": 0, "image": "data:image/png;base64,abc"}
+        self.app._shot_placed = True
+        self.app._shot_window = SimpleNamespace(native=SimpleNamespace(Visible=True))
+        self.app.hide_shot(release=True)
+        self.assertIsNone(self.app._last_shot)
+        self.assertIsNone(self.app._shot_page)
+        self.assertIsNone(self.app._shot_state)
+        self.assertFalse(self.app._shot_placed)
+
+    def test_refresh_icons_skips_unchanged_path(self):
+        path = str(self.app.icon_path())
+        self.app._icon_path_applied = path
+        with patch.object(self.app, "_on_ui") as on_ui:
+            self.app.refresh_icons()
+        on_ui.assert_not_called()
 
 
 if __name__ == "__main__":

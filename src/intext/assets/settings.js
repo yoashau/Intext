@@ -32,8 +32,6 @@ const state = {
   shotDisplay: "popup",
   hotkeyError: "",
   shotHotkeyError: "",
-  hotkeyShown: "",
-  shotHotkeyShown: "",
   fields: Object.fromEntries(SPECS.map((spec) => [spec.key, { enabled: false, value: spec.value }]))
 };
 let saveTimer = 0;
@@ -43,6 +41,7 @@ let editVersion = 0;
 let pendingSaves = 0;
 let initialized = false;
 let pendingLanguages = null;
+const previewKind = document.getElementById("preview-kind");
 
 function showSaveError(failed) {
   const button = document.getElementById("save-error");
@@ -87,7 +86,7 @@ function requestBody() {
       { role: "user", content: "<选中文字>" }
     ]
   };
-  if (document.getElementById('preview-kind').value === 'shot') {
+  if (previewKind.value === 'shot') {
     if (state.shotDisplay === 'overlay' || state.shotInput === 'image') {
       const overlay = state.shotDisplay === 'overlay';
       body.messages[0].content += ' ' + (overlay ? intextPolicy.blocks : intextPolicy.image);
@@ -165,18 +164,26 @@ function hotkeyLabel(spec) {
 }
 
 let recording = "";
+const rejectedKeys = { hotkey: null, shotHotkey: null };
 
-function paintKey(button, recordingNow, spec, error) {
-  const failed = !recordingNow && !!error;
+function paintKey(button, name, label) {
+  const recordingNow = recording === name;
+  const configured = hotkeyLabel(state[name]);
+  const rejected = rejectedKeys[name];
+  const registrationError = state[name + "Error"];
+  const error = recordingNow ? "" : rejected?.error || registrationError;
+  let detail = configured + (registrationError ? " · " + registrationError : "");
+  if (rejected) detail += " · 尝试 " + hotkeyLabel(rejected.spec) + "，" + rejected.error;
   button.replaceChildren();
   const keys = document.createElement("span");
   keys.className = "keycap-keys";
-  keys.textContent = recordingNow ? "请按键" : hotkeyLabel(spec);
-  button.dataset.tooltip = recordingNow ? "Esc 取消录制" : hotkeyLabel(spec) + (failed ? " · " + error : "");
+  keys.textContent = recordingNow ? "请按键" : configured;
+  button.setAttribute("aria-label", label + "快捷键：" + (recordingNow ? "正在录制，Esc 取消录制" : detail));
+  button.dataset.tooltip = recordingNow ? "Esc 取消录制" : detail;
   button.append(keys);
   button.classList.toggle("is-on", recordingNow);
-  button.classList.toggle("is-bad", failed);
-  if (failed) {
+  button.classList.toggle("is-bad", !!error);
+  if (error) {
     button.setAttribute("aria-invalid", "true");
     const note = document.createElement("span");
     note.className = "keycap-state";
@@ -188,25 +195,16 @@ function paintKey(button, recordingNow, spec, error) {
 }
 
 function renderKeys() {
-  const selectError = recording === "hotkey" ? "" : state.hotkeyError;
-  const shotError = recording === "shotHotkey" ? "" : state.shotHotkeyError;
-  paintKey(
-    document.getElementById("hotkey-select"),
-    recording === "hotkey",
-    state.hotkeyShown || state.hotkey,
-    selectError
-  );
-  paintKey(
-    document.getElementById("hotkey-shot"),
-    recording === "shotHotkey",
-    state.shotHotkeyShown || state.shotHotkey,
-    shotError
-  );
+  const selectError = recording === "hotkey" ? "" : rejectedKeys.hotkey?.error || state.hotkeyError;
+  const shotError = recording === "shotHotkey" ? "" : rejectedKeys.shotHotkey?.error || state.shotHotkeyError;
+  paintKey(document.getElementById("hotkey-select"), "hotkey", "划词");
+  paintKey(document.getElementById("hotkey-shot"), "shotHotkey", "截图");
   document.getElementById("select-tip").textContent = selectError ? (ERROR_TIPS[selectError] || SELECT_TIP) : SELECT_TIP;
   document.getElementById("shot-tip").textContent = shotError ? (ERROR_TIPS[shotError] || SHOT_TIP) : SHOT_TIP;
 }
 
 function recordKey(name) {
+  if (!initialized) return;
   recording = name;
   renderKeys();
 }
@@ -217,41 +215,39 @@ function cancelRecording() {
   renderKeys();
 }
 
-function adoptOne(key, errorKey, shownKey, asked, returned, error, fromKeys) {
-  if (!fromKeys && state[shownKey]) return;
-  if (fromKeys && error && returned && returned !== asked) {
-    state[shownKey] = asked;
-    state[key] = returned;
+function adoptKey(key, asked, value) {
+  if (state[key] !== asked || !value[key]) return;
+  const errorKey = key + "Error";
+  const returned = value[key];
+  const error = value[errorKey] || "";
+  state[key] = returned;
+  if (error && returned !== asked) {
+    rejectedKeys[key] ??= { spec: asked, error };
+    state[errorKey] = pendingHotkeys?.[key] === returned ? pendingHotkeys[errorKey] || "" : "";
+  } else {
     state[errorKey] = error;
-    return;
   }
-  state[shownKey] = "";
-  state[key] = returned || asked;
-  state[errorKey] = error;
 }
 
-function adoptHotkeys(value, askedSelect, askedShot, fromKeys) {
+function adoptHotkeys(value, payload) {
   if (!value) return;
-  adoptOne("hotkey", "hotkeyError", "hotkeyShown", askedSelect, value.hotkey, value.hotkeyError || "", fromKeys);
-  adoptOne("shotHotkey", "shotHotkeyError", "shotHotkeyShown", askedShot, value.shotHotkey, value.shotHotkeyError || "", fromKeys);
+  adoptKey("hotkey", payload.hotkey, value);
+  adoptKey("shotHotkey", payload.shotHotkey, value);
   renderKeys();
 }
 
-function pushSave(fromKeys) {
+function pushSave() {
+  if (!initialized) return Promise.resolve(false);
   const bridge = window.pywebview && window.pywebview.api;
   if (bridge && typeof bridge.save === "function") {
-    const sentSelect = state.hotkey;
-    const sentShot = state.shotHotkey;
     const payload = JSON.parse(JSON.stringify(state));
-    delete payload.hotkeyShown;
-    delete payload.shotHotkeyShown;
     delete payload.hotkeyError;
     delete payload.shotHotkeyError;
     const version = ++saveVersion;
     pendingSaves++;
     saveQueue = saveQueue.then(() => bridge.save(payload)).then(function (value) {
       if (version === saveVersion) {
-        adoptHotkeys(value, sentSelect, sentShot, !!fromKeys);
+        adoptHotkeys(value, payload);
         showSaveError(false);
       }
       return true;
@@ -264,6 +260,7 @@ function pushSave(fromKeys) {
 }
 
 async function saveAndHide() {
+  if (!initialized) { api("hide"); return; }
   clearTimeout(saveTimer);
   saveTimer = 0;
   const version = saveVersion + 1, edits = editVersion;
@@ -275,10 +272,10 @@ let pendingHotkeys = null;
 function applyHotkeys(next) {
   if (!next) return;
   pendingHotkeys = next;
-  if (!state.hotkeyShown && next.hotkey === state.hotkey && Object.prototype.hasOwnProperty.call(next, "hotkeyError")) {
+  if (next.hotkey === state.hotkey && Object.hasOwn(next, "hotkeyError")) {
     state.hotkeyError = next.hotkeyError || "";
   }
-  if (!state.shotHotkeyShown && next.shotHotkey === state.shotHotkey && Object.prototype.hasOwnProperty.call(next, "shotHotkeyError")) {
+  if (next.shotHotkey === state.shotHotkey && Object.hasOwn(next, "shotHotkeyError")) {
     state.shotHotkeyError = next.shotHotkeyError || "";
   }
   renderKeys();
@@ -315,6 +312,7 @@ function paintEndpoint() {
 }
 
 function readControls(debounce) {
+  if (!initialized) return;
   editVersion++;
   state.model = document.getElementById("model").value;
   state.endpoint = document.getElementById("endpoint").value;
@@ -407,19 +405,23 @@ function bindMenu(select, button) {
     openMenu = pop;
     button.setAttribute("aria-expanded", "true");
     if (button._comboInput) button._comboInput.setAttribute("aria-expanded", "true");
+    if (event.detail === 0 && document.activeElement === button) focusMenuOption(pop);
   });
   button.addEventListener("keydown", function (event) {
-    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    if (event.isComposing || event.keyCode === 229 || !["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
     if (openMenu !== button._pop || !openMenu) button.click();
-    const items = Array.from(openMenu.querySelectorAll(".menu-opt"));
-    const selected = openMenu.querySelector(".is-on");
-    const item = event.key === "Home" ? items[0] : event.key === "End" ? items[items.length - 1] : selected || (event.key === "ArrowUp" ? items[items.length - 1] : items[0]);
-    if (item) {
-      item.focus({ preventScroll: true });
-      item.scrollIntoView({ block: "nearest" });
-    }
+    focusMenuOption(openMenu, event.key);
   });
+}
+
+function focusMenuOption(pop, key) {
+  const item = key === "Home" ? pop.firstElementChild : key === "End" ? pop.lastElementChild :
+    pop.querySelector(".is-on") || (key === "ArrowUp" ? pop.lastElementChild : pop.firstElementChild);
+  if (item) {
+    item.focus({ preventScroll: true });
+    item.scrollIntoView({ block: "nearest" });
+  }
 }
 
 function mountCombo(input, spec) {
@@ -445,7 +447,8 @@ function mountCombo(input, spec) {
   host.append(input, button);
   bindMenu(input, button);
   input.addEventListener("keydown", function (event) {
-    if (!["ArrowDown", "ArrowUp"].includes(event.key) || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.isComposing || event.keyCode === 229 || !["ArrowDown", "ArrowUp"].includes(event.key) ||
+        event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
     event.preventDefault();
     button.dispatchEvent(new KeyboardEvent("keydown", { key: event.key, bubbles: true, cancelable: true }));
   });
@@ -464,7 +467,7 @@ function ensurePop(select, button) {
     document.body.append(pop);
     pop.addEventListener("mousedown", function (event) { event.stopPropagation(); });
     pop.addEventListener("click", function (event) { event.stopPropagation(); });
-    if (window.intextScroll) window.intextScroll.mount(pop, { inset: 3, size: 3, endInset: 8, layer: 60 });
+    if (window.intextScroll) window.intextScroll.mount(pop, { inset: 3, size: 3, endInset: 8, layer: 60, persistent: true });
     button._pop = pop;
   }
   pop.replaceChildren();
@@ -532,10 +535,16 @@ function placeMenu(pop, button) {
   const room = Math.max(0, Math.min(window.innerHeight - margin * 2, Math.floor(openBelow ? below : above)));
   pop.style.width = rect.width + "px";
   pop.style.minWidth = "0";
-  pop.style.maxHeight = room + "px";
   pop.style.left = rect.left + "px";
   pop.hidden = false;
-  const height = Math.min(pop.scrollHeight, room);
+  // Rest on a whole row so the bottom option is never sliced mid-line.
+  const box = getComputedStyle(pop);
+  const edges = parseFloat(box.paddingTop) + parseFloat(box.paddingBottom) +
+    parseFloat(box.borderTopWidth) + parseFloat(box.borderBottomWidth);
+  const row = pop.firstElementChild ? pop.firstElementChild.offsetHeight : 0;
+  const fitted = row > 0 ? Math.min(room, edges + row * Math.max(1, Math.floor((room - edges) / row))) : room;
+  pop.style.maxHeight = fitted + "px";
+  const height = Math.min(pop.scrollHeight, fitted);
   const top = openBelow ? rect.bottom + gap : rect.top - gap - height;
   pop.style.top = Math.max(margin, Math.min(window.innerHeight - margin - height, top)) + "px";
   if (!pop._aligned) {
@@ -622,8 +631,7 @@ function apply(next) {
   state.shotDisplay = (next.shotDisplay || next.shot_display) === 'overlay' ? 'overlay' : 'popup';
   if (Object.prototype.hasOwnProperty.call(next, "hotkeyError")) state.hotkeyError = next.hotkeyError || "";
   if (Object.prototype.hasOwnProperty.call(next, "shotHotkeyError")) state.shotHotkeyError = next.shotHotkeyError || "";
-  state.hotkeyShown = "";
-  state.shotHotkeyShown = "";
+  rejectedKeys.hotkey = rejectedKeys.shotHotkey = null;
   if (pendingHotkeys) applyHotkeys(pendingHotkeys);
   const incoming = next.fields || {};
   SPECS.forEach((spec) => {
@@ -665,15 +673,20 @@ fillSelect("source", SOURCE_OPTIONS, state.source);
 fillSelect("target", TARGET_OPTIONS, state.target);
 ['shot-input', 'shot-display', 'preview-kind'].forEach(id => mountMenu(document.getElementById(id)));
 ['shot-input', 'shot-display'].forEach(id => document.getElementById(id).addEventListener('change', () => {
-  document.getElementById('preview-kind').value = 'shot';
-  mountMenu(document.getElementById('preview-kind'));
+  previewKind.value = 'shot';
+  mountMenu(previewKind);
 }));
 document.getElementById("endpoint").value = state.endpoint;
 renderKeys();
 buildFields();
 document.getElementById("sheet").addEventListener("submit", function (event) { event.preventDefault(); });
-document.getElementById("sheet").addEventListener("input", function () { readControls(true); });
-document.getElementById("sheet").addEventListener("change", function () { readControls(false); });
+document.getElementById("sheet").addEventListener("input", function (event) {
+  if (event.target !== previewKind) readControls(true);
+});
+document.getElementById("sheet").addEventListener("change", function (event) {
+  if (event.target === previewKind) renderCode();
+  else readControls(false);
+});
 document.getElementById("stash").addEventListener("click", saveAndHide);
 document.getElementById("save-error").addEventListener("click", function () { clearTimeout(saveTimer); saveTimer = 0; pushSave(); });
 document.getElementById("sheet").addEventListener("scroll", function () {
@@ -753,50 +766,29 @@ document.addEventListener("keydown", function (event) {
     if (event.code && event.code.indexOf("Digit") === 0) key = event.code.slice(5);
     if (/^f([1-9]|1[0-2])$/i.test(event.key)) key = event.key.toLowerCase();
     if (!/^([a-z0-9]|f(?:[1-9]|1[0-2]))$/.test(key)) {
-      const spec = parts.concat(key).join("+");
-      if (recording === "hotkey") {
-        state.hotkeyShown = spec;
-        state.hotkeyError = "无效";
-      } else {
-        state.shotHotkeyShown = spec;
-        state.shotHotkeyError = "无效";
-      }
-      recording = "";
-      renderKeys();
+      rejectedKeys[recording] = { spec: parts.concat(key).join("+"), error: "无效" };
+      cancelRecording();
       return;
     }
     parts.push(key);
     const spec = parts.join("+");
-    const other = recording === "hotkey" ? (state.shotHotkeyShown || state.shotHotkey) : (state.hotkeyShown || state.hotkey);
+    const other = recording === "hotkey" ? state.shotHotkey : state.hotkey;
     if (spec === other) {
-      if (recording === "hotkey") {
-        state.hotkeyShown = spec;
-        state.hotkeyError = "重复";
-      } else {
-        state.shotHotkeyShown = spec;
-        state.shotHotkeyError = "重复";
-      }
-      recording = "";
-      renderKeys();
+      rejectedKeys[recording] = { spec, error: "重复" };
+      cancelRecording();
       return;
     }
     state[recording] = spec;
-    if (recording === "hotkey") {
-      state.hotkeyShown = "";
-      state.hotkeyError = "";
-    } else {
-      state.shotHotkeyShown = "";
-      state.shotHotkeyError = "";
-    }
-    recording = "";
-    renderKeys();
-    pushSave(true);
+    rejectedKeys[recording] = null;
+    state[recording + "Error"] = "";
+    cancelRecording();
+    pushSave();
     return;
   }
   if (event.key === "Escape" && openMenu) {
     const anchor = menuAnchor;
     closeMenu();
-    if (anchor) anchor.focus({ preventScroll: true });
+    if (anchor) (anchor._comboInput || anchor).focus({ preventScroll: true });
     event.preventDefault();
     return;
   }
@@ -822,31 +814,48 @@ function applyLanguages(next) {
     pushSave();
   }
 }
-window.intextSettings = { apply: apply, hotkeys: applyHotkeys, languages: applyLanguages, body: requestBody };
+let activeResizeUp = null;
+window.intextSettings = {
+  apply: apply,
+  hotkeys: applyHotkeys,
+  languages: applyLanguages,
+  body: requestBody,
+  endResize: function () { if (activeResizeUp) activeResizeUp(); }
+};
 renderCode();
 if (window.intextScroll) {
-  window.intextScroll.mount(document.getElementById("sheet"), { inset: 4, size: 4, endInset: 18 });
+  window.intextScroll.mount(document.getElementById("sheet"), { inset: 12, size: 4, hitPadding: 2, endInset: 18 });
   window.intextScroll.mount(document.getElementById("live"), { inset: 4, size: 4, endInset: 8 });
 }
+["pointermove", "mousemove", "pointerenter"].forEach(function (type) {
+  window.addEventListener(type, function (event) {
+    if (activeResizeUp && (event.buttons & 1) === 0) activeResizeUp();
+  }, { passive: true });
+});
 ["n", "s", "e", "w", "nw", "ne", "sw", "se"].forEach(function (edge) {
   const node = document.createElement("div");
   node.className = "resize resize-" + edge;
+  node.setAttribute("aria-hidden", "true");
   node.addEventListener("mousedown", function (event) {
     if (event.button !== 0) return;
     event.preventDefault();
     event.stopPropagation();
+    if (activeResizeUp) activeResizeUp();
     const cursors = { n: "ns-resize", s: "ns-resize", e: "ew-resize", w: "ew-resize", ne: "nesw-resize", sw: "nesw-resize", nw: "nwse-resize", se: "nwse-resize" };
     document.documentElement.classList.add("is-resizing");
     document.documentElement.style.cursor = cursors[edge];
     const bridge = window.pywebview && window.pywebview.api;
     if (bridge && bridge.begin_resize) bridge.begin_resize(edge);
     function up() {
+      if (activeResizeUp !== up) return;
+      activeResizeUp = null;
       window.removeEventListener("mouseup", up);
       window.removeEventListener("blur", up);
       document.documentElement.classList.remove("is-resizing");
       document.documentElement.style.cursor = "";
       if (bridge && bridge.end_resize) bridge.end_resize();
     }
+    activeResizeUp = up;
     window.addEventListener("mouseup", up);
     window.addEventListener("blur", up);
   });

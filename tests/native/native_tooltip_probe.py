@@ -146,6 +146,7 @@ def main() -> int:
             # Esc must cancel hotkey recording even if a help tooltip is up.
             view = views[0]
             ui(lambda: app._show_native(view))
+            view.evaluate_js("intextSettings.apply({})")
             view.evaluate_js("document.getElementById('hotkey-select').focus();document.getElementById('hotkey-select').click()")
             check(view.evaluate_js("document.getElementById('hotkey-select').classList.contains('is-on')"),
                   'hotkey recording starts')

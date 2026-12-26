@@ -2,12 +2,11 @@
 (() => {
   const md = window.markdownit({html:false, breaks:true, linkify:false, typographer:false});
   md.renderer.rules.image = (tokens, index) => md.utils.escapeHtml(tokens[index].content || '');
-  md.renderer.rules.link_open = () => '<span class="md-link">';
-  md.renderer.rules.link_close = () => '</span>';
+  md.renderer.rules.link_open = md.renderer.rules.link_close = () => '';
   md.renderer.rules.table_open = () => '<div class="md-table"><table>';
   md.renderer.rules.table_close = () => '</table></div>';
   function math(content, display) {
-    try { return window.katex.renderToString(content, {displayMode:display, throwOnError:false, errorColor:'var(--warning-ink)', trust:false, strict:'ignore', maxExpand:1000}); }
+    try { return window.katex.renderToString(content, {displayMode:display, throwOnError:false, errorColor:'var(--warning-ink)', trust:false, strict:'ignore', maxExpand:1000, maxSize:20}); }
     catch (_) { return md.utils.escapeHtml(content); }
   }
   md.inline.ruler.before('escape', 'intext_math', (state, silent) => {
@@ -17,7 +16,12 @@
     if(dollar && /\s/.test(src[start+1] || '')) return false;
     const opening=slash?'\\(':'$', closing=slash?'\\)':'$';
     let end=start+opening.length;
-    while((end=src.indexOf(closing,end))>=0 && src[end-1]==='\\') end+=closing.length;
+    while((end=src.indexOf(closing,end))>=0){
+      let backslashes=0;
+      while(end-1-backslashes>=start+opening.length && src[end-1-backslashes]==='\\') backslashes++;
+      if(backslashes%2===0) break;
+      end+=closing.length;
+    }
     if(end<0 || src.slice(start+opening.length,end).includes('\n')) return false;
     if(dollar && /\s/.test(src[end-1])) return false;
     if(dollar && /\d/.test(src[end+1] || '')) return false;
@@ -30,8 +34,10 @@
     const opening=line.startsWith('$$')?'$$':line.startsWith('\\[')?'\\[':'';
     if(!opening)return false;
     const closing=opening==='$$'?'$$':'\\]';let content=line.slice(opening.length), next=start;
-    let found=content.endsWith(closing);
-    if(found)content=content.slice(0,-closing.length);
+    const trimmed=content.trimEnd();
+    let found=trimmed.endsWith(closing);
+    if(found)content=trimmed.slice(0,-closing.length);
+    else if(content.includes(closing))return false;
     else for(next=start+1;next<end;next++){
       const value=state.src.slice(state.bMarks[next]+state.tShift[next],state.eMarks[next]);
       if(value.trimEnd().endsWith(closing)){content+='\n'+value.trimEnd().slice(0,-closing.length);found=true;break;}

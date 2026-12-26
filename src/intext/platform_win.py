@@ -13,8 +13,8 @@ from concurrent.futures import Future, TimeoutError
 from ctypes import wintypes
 from dataclasses import dataclass
 
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 
 def _bind() -> None:
@@ -46,6 +46,40 @@ def _bind() -> None:
     user32.MonitorFromPoint.restype = wintypes.HANDLE
     user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
     user32.GetMonitorInfoW.restype = wintypes.BOOL
+    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    user32.GetAsyncKeyState.restype = ctypes.c_short
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+    user32.SetWindowLongW.restype = ctypes.c_long
+    user32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE,
+        wintypes.LPCWSTR,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.LoadImageW.restype = wintypes.HANDLE
+    user32.DestroyIcon.argtypes = [wintypes.HICON]
+    user32.DestroyIcon.restype = wintypes.BOOL
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    for name, args, restype in (
+        ("GetDpiForWindow", [wintypes.HWND], wintypes.UINT),
+        ("GetDpiForSystem", [], wintypes.UINT),
+        ("GetSystemMetricsForDpi", [ctypes.c_int, wintypes.UINT], ctypes.c_int),
+    ):
+        try:
+            fn = getattr(user32, name)
+            fn.argtypes = args
+            fn.restype = restype
+        except AttributeError:
+            pass
 
 
 
@@ -358,14 +392,10 @@ _CTRL_VKS = (VK_CONTROL, 0xA2, 0xA3)
 
 
 def _modifier_down() -> bool:
-    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
-    user32.GetAsyncKeyState.restype = ctypes.c_short
     return any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in _MODIFIER_VKS)
 
 
 def _held_modifiers() -> tuple[int, ...]:
-    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
-    user32.GetAsyncKeyState.restype = ctypes.c_short
     return tuple(vk for vk in _MODIFIER_VKS if user32.GetAsyncKeyState(vk) & 0x8000)
 
 
@@ -468,7 +498,7 @@ def _await_clipboard(wait_s: float, *, original: tuple[int, int],
             return None
         current = _clipboard_snapshot()
         if current is not None and current.version != original:
-            if focused_hwnd() == focus and _window_process(current.version[1]) == process:
+            if focused_hwnd() == focus and (current.version[1] == 0 or _window_process(current.version[1]) == process):
                 return current
             return None
         remaining = deadline - time.monotonic()
@@ -544,6 +574,8 @@ def read_selected_text(wait_s: float = 0.6) -> str | None:
     # A timed-out WM_COPY can still write later. Avoid sending a second copy.
     if captured is None and returned:
         for release_timeout, copy_wait in ((0.35, wait_s), (0.2, 0.35)):
+            if focused_hwnd() != initial_focus or _clipboard_version() != original.version:
+                break
             if _inject_copy(release_timeout, expected_focus=initial_focus, expected_clipboard=original.version):
                 captured = _await_clipboard(copy_wait + 0.12, original=original.version,
                                             focus=initial_focus, process=process)
@@ -617,13 +649,6 @@ def apps_use_light_theme() -> bool:
 def small_icon_size() -> int:
     SM_CXSMICON = 49
     try:
-        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-        user32.FindWindowW.restype = wintypes.HWND
-        user32.GetDpiForWindow.argtypes = [wintypes.HWND]
-        user32.GetDpiForWindow.restype = wintypes.UINT
-        user32.GetDpiForSystem.restype = wintypes.UINT
-        user32.GetSystemMetricsForDpi.argtypes = [ctypes.c_int, wintypes.UINT]
-        user32.GetSystemMetricsForDpi.restype = ctypes.c_int
         taskbar = user32.FindWindowW("Shell_TrayWnd", None)
         dpi = user32.GetDpiForWindow(taskbar) if taskbar else 0
         size = user32.GetSystemMetricsForDpi(SM_CXSMICON, dpi or user32.GetDpiForSystem())
@@ -638,22 +663,11 @@ def small_icon_size() -> int:
 def load_icon(path: str, size: int):
     LR_LOADFROMFILE = 0x0010
     IMAGE_ICON = 1
-    user32.LoadImageW.argtypes = [
-        wintypes.HINSTANCE,
-        wintypes.LPCWSTR,
-        wintypes.UINT,
-        ctypes.c_int,
-        ctypes.c_int,
-        wintypes.UINT,
-    ]
-    user32.LoadImageW.restype = wintypes.HANDLE
     return user32.LoadImageW(None, path, IMAGE_ICON, size, size, LR_LOADFROMFILE)
 
 
 def destroy_icon(handle) -> None:
     if handle:
-        user32.DestroyIcon.argtypes = [wintypes.HICON]
-        user32.DestroyIcon.restype = wintypes.BOOL
         user32.DestroyIcon(handle)
 
 
@@ -699,10 +713,6 @@ def set_taskbar_button(hwnd: int, visible: bool) -> None:
     WS_EX_TOOLWINDOW = 0x00000080
     WS_EX_APPWINDOW = 0x00040000
     flags = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020
-    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.GetWindowLongW.restype = ctypes.c_long
-    user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
-    user32.SetWindowLongW.restype = ctypes.c_long
     style = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE))
     if visible:
         cleaned = (style | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW
@@ -727,18 +737,11 @@ _instance_mutex = None
 def claim_instance() -> bool:
     global _instance_mutex
     ERROR_ALREADY_EXISTS = 183
-    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
-    kernel32.CreateMutexW.restype = wintypes.HANDLE
-    kernel32.GetLastError.restype = wintypes.DWORD
     _instance_mutex = kernel32.CreateMutexW(None, False, "Local\\Intext.Instance")
-    return kernel32.GetLastError() != ERROR_ALREADY_EXISTS
+    return ctypes.get_last_error() != ERROR_ALREADY_EXISTS
 
 
 def signal_running_instance() -> bool:
-    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-    user32.FindWindowW.restype = wintypes.HWND
-    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    user32.PostMessageW.restype = wintypes.BOOL
     for _ in range(50):
         hwnd = user32.FindWindowW("IntextShell", "Intext")
         if hwnd:
@@ -792,9 +795,31 @@ def logical_work_size() -> tuple[int, int]:
         return (1280, 800)
 
 
+def monitor_dpi_at(x: int, y: int) -> int:
+    try:
+        monitor = user32.MonitorFromPoint(POINT(int(x), int(y)), 2)
+        if monitor:
+            shcore = ctypes.WinDLL("shcore", use_last_error=True)
+            shcore.GetDpiForMonitor.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                ctypes.POINTER(wintypes.UINT),
+                ctypes.POINTER(wintypes.UINT),
+            ]
+            shcore.GetDpiForMonitor.restype = ctypes.c_long
+            dx = wintypes.UINT()
+            dy = wintypes.UINT()
+            if shcore.GetDpiForMonitor(monitor, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0 and dx.value:
+                return int(dx.value)
+    except Exception:
+        pass
+    try:
+        return int(user32.GetDpiForSystem() or 96)
+    except Exception:
+        return 96
+
+
 def _button_down() -> bool:
-    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
-    user32.GetAsyncKeyState.restype = ctypes.c_short
     return bool(user32.GetAsyncKeyState(0x01) & 0x8000)
 
 
@@ -860,10 +885,10 @@ def begin_form_resize(form, edge: str, on_finished=None, *, minimum=None) -> Non
             return
         try:
             if form.IsDisposed:
-                finish()
+                end_form_resize(form)
                 return
         except Exception:
-            finish()
+            end_form_resize(form)
             return
         pos = Cursor.Position
         dx = int(pos.X) - state["sx"]

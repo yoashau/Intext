@@ -1,12 +1,19 @@
 # -*- mode: python ; coding: utf-8 -*-
 from pathlib import Path
+from runpy import run_path
 
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules, copy_metadata
 
 root = Path(SPECPATH).resolve().parent
-datas = [(str(root / "src" / "intext" / "assets"), "intext/assets")]
+assets = root / "src" / "intext" / "assets"
+models = run_path(str(root / "packaging" / "prepare_ocr.py"))["MODELS"]
+datas = [
+    (str(path), f"intext/assets/{path.name}" if path.is_dir() else "intext/assets")
+    for path in sorted(assets.iterdir()) if path.name != "ocr"
+]
+datas += [(str(assets / "ocr" / name), "intext/assets/ocr") for name in models]
 binaries = []
-hidden = ["clr", "pythonnet", "clr_loader", "bottle", "proxy_tools", "webview.platforms.winforms", "intext.smooth_frame"]
+hidden = ["clr", "pythonnet", "clr_loader", "bottle", "proxy_tools", "socksio", "webview.platforms.winforms", "intext.smooth_frame"]
 hidden += collect_submodules("rapidocr")
 datas += collect_data_files("rapidocr", excludes=["models/*"])
 datas += copy_metadata("rapidocr")

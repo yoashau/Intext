@@ -87,6 +87,12 @@ class ProviderTimeoutTest(unittest.TestCase):
         self.assertNotIn("sk-secretsecret", message)
         self.assertIn("请求失败", message)
 
+    def test_length_finish_reason_without_content_key_reports_truncation(self):
+        from intext.translate import extract_chat_text
+
+        with self.assertRaisesRegex(TranslationError, "输出长度限制"):
+            extract_chat_text({"choices": [{"finish_reason": "length", "message": {"reasoning_content": "thinking..."}}]})
+
 
 if __name__ == "__main__":
     unittest.main()

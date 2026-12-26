@@ -84,6 +84,33 @@ class NativeCaptureTests(unittest.TestCase):
         output = mask_screenshot(image, selection).image()
         self.assertEqual(output.crop((10, 10, 190, 190)).tobytes(), image.crop((20, 20, 200, 200)).tobytes())
 
+    def test_lasso_preview_reveals_black_with_a_soft_fill(self):
+        from PIL import Image
+        from intext.capture_win import _Surface, _selection_preview
+        from intext.selection_win import FreehandFill
+        from intext.screenshot import lasso_selection, mask_screenshot
+
+        size = (120, 120)
+        points = [(20, 20), (100, 20), (90, 100), (20, 100)]
+        black = Image.new("RGB", size, "black")
+        preview = _selection_preview(black)
+        source = _Surface(size, preview.tobytes("raw", "BGRX"))
+        frame = _Surface(size, black.tobytes("raw", "BGRX"))
+        fill = FreehandFill(source)
+        try:
+            fill.draw(frame.dc, points, (0, 0, *size))
+            rendered = frame.to_image()
+            self.assertEqual(rendered.getpixel((60, 60)), (28, 28, 28))
+            self.assertEqual(rendered.getpixel((10, 10)), (0, 0, 0))
+            # Antialiasing may lighten edge pixels up to the fill, with no brighter rim.
+            self.assertEqual(rendered.getextrema(), ((0, 28),) * 3)
+            crop = mask_screenshot(black, lasso_selection(points)).image()
+            self.assertEqual(crop.getpixel((40, 40)), (0, 0, 0))
+        finally:
+            fill.close()
+            frame.close()
+            source.close()
+
     def test_native_frozen_surface_is_cropped_in_physical_screen_coordinates(self):
         from unittest.mock import patch
         from PIL import Image
@@ -204,7 +231,7 @@ class NativeCaptureTests(unittest.TestCase):
 
     def test_drag_frames_do_not_expose_the_dimmed_intermediate_pass(self):
         from ctypes import wintypes
-        from PIL import Image
+        from PIL import Image, ImageDraw
         from intext.capture_win import select_region
 
         user = ctypes.WinDLL("user32", use_last_error=True)
@@ -233,8 +260,10 @@ class NativeCaptureTests(unittest.TestCase):
             user.EnumWindows(callback_type(visit), 0)
             return found[0] if found else None
 
+        image = Image.new("RGB", (500, 300), (250, 230, 210))
+        ImageDraw.Draw(image).rectangle((0, 0, 49, 299), fill="black")
         with ThreadPoolExecutor(max_workers=1) as worker:
-            future = worker.submit(select_region, Image.new("RGB", (500, 300), (250, 230, 210)), (50, 50, 500, 300))
+            future = worker.submit(select_region, image, (50, 50, 500, 300))
             deadline, hwnd = time.monotonic() + 5, None
             while not hwnd and time.monotonic() < deadline:
                 hwnd = find()
@@ -251,13 +280,18 @@ class NativeCaptureTests(unittest.TestCase):
                     while gdi.GetPixel(dc, 60, 60) != expected and time.monotonic() < deadline:
                         time.sleep(0.01)
                     self.assertEqual(gdi.GetPixel(dc, 60, 60), expected)
-                    # The selection boundary uses only original/dimmed pixels.
-                    dimmed = gdi.GetPixel(dc, 10, 10)
+                    red, green, blue = (round(channel * 122 / 255) for channel in (250, 230, 210))
+                    dimmed = red | green << 8 | blue << 16
                     self.assertNotEqual(dimmed, expected)
-                    for x, y in ((80, 20), (80, 129), (20, 80), (129, 80)):
+                    for x, y in ((80, 20), (80, 129), (129, 80)):
                         self.assertEqual(gdi.GetPixel(dc, x, y), expected)
                     for x, y in ((80, 19), (80, 130), (19, 80), (130, 80)):
-                        self.assertEqual(gdi.GetPixel(dc, x, y), dimmed)
+                        self.assertEqual(gdi.GetPixel(dc, x, y), 0 if x < 50 else dimmed)
+                    shadow_fill = 28 | 28 << 8 | 28 << 16
+                    for x, y in ((30, 80), (30, 20), (30, 129), (20, 80)):
+                        self.assertEqual(gdi.GetPixel(dc, x, y), shadow_fill)
+                    self.assertEqual(gdi.GetPixel(dc, 30, 19), 0)
+                    self.assertEqual(gdi.GetPixel(dc, 30, 130), 0)
                     samples = []
                     for index in range(80):
                         x = 140 + index % 120
@@ -268,7 +302,7 @@ class NativeCaptureTests(unittest.TestCase):
                     # Shrinking must restore the old highlighted area.
                     user.PostMessageW(hwnd, 0x0200, 1, 100 | 100 << 16)
                     deadline = time.monotonic() + 2
-                    while gdi.GetPixel(dc, 120, 120) == expected and time.monotonic() < deadline:
+                    while gdi.GetPixel(dc, 80, 130) != dimmed and time.monotonic() < deadline:
                         time.sleep(0.005)
                     self.assertNotEqual(gdi.GetPixel(dc, 120, 120), expected)
                     self.assertEqual(gdi.GetPixel(dc, 60, 60), expected)
@@ -278,3 +312,39 @@ class NativeCaptureTests(unittest.TestCase):
             finally:
                 user.PostMessageW(hwnd, 0x0100, 0x1B, 0)
                 future.result(timeout=5)
+
+    def test_preview_surface_matches_pil_selection_preview(self):
+        from PIL import Image
+        from intext.capture_win import _Surface, _preview_surface_from, _selection_preview
+
+        image = Image.new("RGB", (64, 300))
+        for y in range(300):
+            for x in range(64):
+                # Cover black, deep shadow, boundary around luma 56, saturated blue, midtone, and white.
+                if y < 60:
+                    image.putpixel((x, y), (0, 0, 0))
+                elif y < 120:
+                    image.putpixel((x, y), (x, x * 2 % 256, 255))
+                elif y < 180:
+                    image.putpixel((x, y), (x, (x + 20) % 256, (x + 40) % 256))
+                else:
+                    image.putpixel((x, y), (200, 210, 220))
+        expected = _selection_preview(image)
+        surface = _Surface(image.size, image.tobytes("raw", "BGRX"))
+        preview = None
+        try:
+            preview = _preview_surface_from(surface)
+            self.assertIsNotNone(preview)
+            actual = preview.to_image()
+            self.assertEqual(actual.tobytes(), expected.tobytes())
+        finally:
+            if preview is not None:
+                preview.close()
+            surface.close()
+
+        bright = Image.new("RGB", (32, 32), (200, 200, 200))
+        bright_surface = _Surface(bright.size, bright.tobytes("raw", "BGRX"))
+        try:
+            self.assertIsNone(_preview_surface_from(bright_surface))
+        finally:
+            bright_surface.close()

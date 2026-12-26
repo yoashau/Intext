@@ -87,3 +87,35 @@ class ShellTests(unittest.TestCase):
             self.shell._add_icon()
         self.assertEqual(self.shell._icon, 10)
         destroy.assert_not_called()
+
+    def test_post_message_argtypes_are_bound(self):
+        self.assertIsNotNone(self.module.user32.PostMessageW.argtypes)
+        self.assertEqual(len(self.module.user32.PostMessageW.argtypes), 4)
+
+    def test_swap_hotkeys_updates_tray_tooltip(self):
+        self.shell.hwnd = 123
+        self.shell.tip = 'Intext  Ctrl + Alt + Q'
+        with patch.object(self.shell, '_register'), \
+             patch.object(self.module.shell32, 'Shell_NotifyIconW', return_value=True) as notify:
+            self.shell._swap_hotkeys('ctrl+alt+t', 'ctrl+alt+e')
+        self.assertEqual(self.shell.tip, 'Intext  Ctrl + Alt + T')
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[0], self.module.NIM_MODIFY)
+
+    def test_unrelated_setting_change_does_not_reload_theme_or_icon(self):
+        import ctypes
+        self.shell.on_theme = Mock()
+        self.shell.on_network_change = Mock()
+        buf = ctypes.create_unicode_buffer('UnrelatedSetting')
+        with patch.object(self.shell, '_replace_icon') as replace:
+            self.shell._wndproc(123, self.module.WM_SETTINGCHANGE, 0, ctypes.addressof(buf))
+        replace.assert_not_called()
+        self.shell.on_theme.assert_not_called()
+        self.shell.on_network_change.assert_not_called()
+
+        net_buf = ctypes.create_unicode_buffer('InternetSettings')
+        with patch.object(self.shell, '_replace_icon') as replace:
+            self.shell._wndproc(123, self.module.WM_SETTINGCHANGE, 0, ctypes.addressof(net_buf))
+        replace.assert_not_called()
+        self.shell.on_theme.assert_not_called()
+        self.shell.on_network_change.assert_called_once()

@@ -1,6 +1,101 @@
 /* Shared controls, selection shortcuts and frameless-window interaction. */
 (function () {
+  const announcement = document.getElementById("announcement");
+  const warning = document.getElementById("action-warning");
+  const copyFailure = "复制失败，请重试";
+  let warningTimer = 0;
+  let startCopyFeedback;
+
+  function announce(message, failed = false) {
+    if (announcement) announcement.textContent = message;
+    if (!warning) return;
+    clearTimeout(warningTimer);
+    warning.textContent = failed ? message : "";
+    warning.hidden = !failed;
+    if (failed) warningTimer = setTimeout(() => { warning.hidden = true; }, 5000);
+  }
+
+  function firstTextRect(element) {
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const start = node.data.search(/\S/u);
+      if (start < 0) continue;
+      const range = document.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, start + 1);
+      const rect = range.getBoundingClientRect();
+      if (rect.height > 1 && rect.width > 0) return rect;
+    }
+  }
+
   window.intextControls = {
+    announce,
+    bindReadingFocus(panel, getText) {
+      function update() {
+        const region = panel.querySelector(":is(.content, .viewport, .reading):focus");
+        if (!region || !panel.offsetWidth) return;
+        const panelRect = panel.getBoundingClientRect();
+        const scale = panelRect.width / panel.offsetWidth;
+        const element = getText(region);
+        const text = element && firstTextRect(element);
+        const anchor = element || region;
+        const style = getComputedStyle(anchor);
+        const lineHeight = parseFloat(style.lineHeight) || 24;
+        // Keep the cue at the reading origin while the text scrolls.
+        const center = text ? text.top + text.height / 2 :
+          anchor.getBoundingClientRect().top + (parseFloat(style.paddingTop) + lineHeight / 2) * scale;
+        const scrollOffset = text || anchor !== region ? region.scrollTop : 0;
+        panel.style.setProperty("--reading-focus-center", (center - panelRect.top) / scale + scrollOffset + "px");
+      }
+      panel.addEventListener("focusin", update);
+      new ResizeObserver(update).observe(panel);
+      return update;
+    },
+    bindCopy(button, readText) {
+      const label = button.getAttribute("aria-label");
+      let timer = 0;
+      let attempt = 0;
+      function reset() {
+        attempt++;
+        clearTimeout(timer);
+        button.classList.remove("is-copied", "is-copy-failed");
+        button.dataset.tooltip = label;
+        button.setAttribute("aria-label", label);
+      }
+      function showFeedback(copied) {
+        const message = copied ? "已复制" : copyFailure;
+        button.classList.add(copied ? "is-copied" : "is-copy-failed");
+        button.dataset.tooltip = message;
+        button.setAttribute("aria-label", message);
+        announce(message);
+        timer = setTimeout(reset, copied ? 1400 : 5000);
+      }
+      function beginFeedback() {
+        reset();
+        const requested = attempt;
+        return (copied, selection = false) => {
+          if (requested !== attempt) return;
+          if (copied && selection) announce("已复制所选文字");
+          else showFeedback(copied);
+        };
+      }
+      startCopyFeedback = beginFeedback;
+      button.addEventListener("click", async function () {
+        const text = readText();
+        if (!text) return;
+        const finish = beginFeedback();
+        let copied = false;
+        try { copied = !!await window.pywebview?.api?.copy_text(text); } catch (_) {}
+        finish(copied);
+      });
+      return reset;
+    },
+    showModel(button, model) {
+      const label = model ? "请求设置：" + model : "设置模型";
+      button.querySelector(".model-name").textContent = model || label;
+      button.setAttribute("aria-label", label);
+      button.dataset.tooltip = label;
+    },
     languageArrow(bidirectional = false) {
       const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
       svg.setAttribute("viewBox", "0 0 20 20");
@@ -33,27 +128,28 @@
         !event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
         !(event.code === "KeyC" || ["c", "insert"].includes(event.key.toLowerCase()))) return;
     const editable = "input, textarea, select, [contenteditable]:not([contenteditable='false'])";
-    if (event.target.closest(editable) || document.activeElement?.closest(editable)) return;
+    if (event.target?.closest?.(editable) || document.activeElement?.closest?.(editable)) return;
     const text = window.getSelection()?.toString();
     const api = window.pywebview && window.pywebview.api;
     if (!text || !api || typeof api.copy_text !== "function") return;
     event.preventDefault();
-    const announce = success => {
-      const status = document.getElementById("announcement");
-      if (status && window.getSelection()?.toString() === text)
-        status.textContent = success ? "已复制所选文字" : "复制失败，请重试";
+    const finish = startCopyFeedback?.();
+    const finishCopy = success => {
+      if (window.getSelection()?.toString() !== text) return;
+      if (finish) finish(success, true);
+      else announce(success ? "已复制所选文字" : copyFailure);
     };
     // Capture the string before crossing the asynchronous bridge. A later
     // selection or result update must not change what this shortcut copies.
-    try { Promise.resolve(api.copy_text(text)).then(announce, () => announce(false)); }
-    catch (_) { announce(false); }
+    try { Promise.resolve(api.copy_text(text)).then(finishCopy, () => finishCopy(false)); }
+    catch (_) { finishCopy(false); }
   });
 
   // All frameless pages share one hit policy. The screenshot viewport's
   // letterboxing is draggable; the image and selectable content are not.
   const interactive = "input, textarea, select, option, button, a, [contenteditable], " +
     "[role='button'], [role='menu'], [role='listbox'], .code, .resize, .choice, .switch, " +
-    ".keycap, .menu-pop, .result, .source, .content, .tip, .tooltip, .mac-thumb, #image-frame";
+    ".keycap, .menu-pop, .result, .source, .content, .reading, .tip, .tooltip, .mac-thumb, #image-frame";
   document.addEventListener("dragstart", function (event) { event.preventDefault(); });
   document.addEventListener("mousedown", function (event) {
     if (event.defaultPrevented || event.button !== 0) return;
@@ -109,6 +205,15 @@
     if (!text) { hide(); return; }
     const rect = button.getBoundingClientRect();
     if (rect.bottom <= 0 || rect.top >= innerHeight) { hide(); return; }
+    const boundary = button.closest("[data-tooltip-boundary]")?.getBoundingClientRect();
+    const minTop = boundary ? Math.max(8, boundary.top + 4) : 8;
+    const maxBottom = boundary ? Math.min(innerHeight - 8, boundary.bottom - 4) : innerHeight - 8;
+    const below = rect.bottom + 6;
+    const spaceBelow = maxBottom - below;
+    const spaceAbove = rect.top - 6 - minTop;
+    const room = Math.max(spaceBelow, spaceAbove);
+    if (boundary && room < 24) { hide(); return; }
+    tooltip.style.maxHeight = boundary || room >= 48 ? room + "px" : "";
     tooltip.textContent = text;
     tooltip.classList.remove("is-scrollable");
     tooltip.scrollTop = 0;
@@ -116,17 +221,18 @@
     tooltip.classList.toggle("is-scrollable", tooltip.scrollHeight > tooltip.clientHeight + 1);
     const bounds = tooltip.getBoundingClientRect();
     const left = Math.max(8, Math.min(rect.left, innerWidth - bounds.width - 8));
-    const below = rect.bottom + 6;
-    const top = below + bounds.height <= innerHeight - 8 ? below : rect.top - bounds.height - 6;
+    const top = below + bounds.height <= maxBottom || spaceBelow >= spaceAbove
+      ? below
+      : rect.top - bounds.height - 6;
     tooltip.style.left = left + "px";
-    tooltip.style.top = Math.max(8, Math.min(top, innerHeight - bounds.height - 8)) + "px";
+    tooltip.style.top = Math.max(minTop, Math.min(top, maxBottom - bounds.height)) + "px";
     const ids = (button.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
     if (!ids.includes(tooltip.id)) ids.push(tooltip.id);
     button.setAttribute("aria-describedby", ids.join(" "));
   }
 
   function target(event) {
-    return event.target.closest(".help, [data-tooltip]");
+    return event.target?.closest?.(".help, [data-tooltip]") || null;
   }
 
   function keyboardOwnsTooltip() {

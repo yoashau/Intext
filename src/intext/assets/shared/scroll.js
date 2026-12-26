@@ -1,7 +1,6 @@
 /* Overlay scrollbar. macOS draws no track and no arrows. The thumb is a thin
    translucent capsule that appears while scrolling and fades out. */
 (function () {
-  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const style = document.createElement("style");
   style.textContent = [
     "* { scrollbar-width: none; }",
@@ -17,13 +16,15 @@
     "}",
     ".mac-thumb.is-on { opacity: 1; pointer-events: auto; transition-duration: 80ms, 160ms; }",
     ".mac-thumb.is-hot { background: var(--scroll-thumb-hot); }",
+    ".mac-thumb::before { content: ''; position: absolute; inset: var(--thumb-hit-inset, 0); }",
+    "@media (forced-colors: active) { .mac-thumb { forced-color-adjust: none; background: GrayText; } .mac-thumb.is-hot { background: CanvasText; } }",
     "@media (prefers-reduced-motion: reduce) { .mac-thumb { transition: none; } }"
   ].join("\n");
   document.head.appendChild(style);
 
   function mount(scroller, options) {
     if (!scroller) return;
-    const inset = (options && options.inset) || 4;
+    const inset = options?.inset ?? 4;
     const size = (options && options.size) || 4;
     const endInset = (options && options.endInset) || 14;
     const y = document.createElement("div");
@@ -36,6 +37,10 @@
     const layer = String((options && options.layer) || 40);
     y.style.zIndex = layer;
     x.style.zIndex = layer;
+    if (options?.hitPadding) {
+      y.style.setProperty("--thumb-hit-inset", `0 -${options.hitPadding}px`);
+      x.style.setProperty("--thumb-hit-inset", `-${options.hitPadding}px 0`);
+    }
     document.body.append(y, x);
 
     let frame = 0;
@@ -52,13 +57,20 @@
       const track = Math.max(0, span - endInset * 2);
       const view = vertical ? scroller.clientHeight : scroller.clientWidth;
       const total = vertical ? scroller.scrollHeight : scroller.scrollWidth;
-      const thumb = total > 0 ? Math.max(28, Math.min(track, track * (view / total))) : track;
+      const thumb = total > 0 ? Math.min(track, Math.max(28, track * (view / total))) : track;
       const travel = Math.max(1, track - thumb);
       const pos = overflow > 1 ? ((vertical ? scroller.scrollTop : scroller.scrollLeft) / overflow) * travel : 0;
       return { rect, overflow, thumb, travel, pos };
     }
 
     function place() {
+      if (scroller.hidden || !scroller.isConnected) {
+        y.hidden = true;
+        x.hidden = true;
+        y.classList.remove("is-on", "is-hot");
+        x.classList.remove("is-on", "is-hot");
+        return;
+      }
       const yM = axis("y");
       const xM = axis("x");
       if (options && options.fade) {
@@ -71,8 +83,9 @@
         scroller.style.setProperty("--scroll-fade-top", (top > 1 ? Math.min(depth, top) : 0) + "px");
         scroller.style.setProperty("--scroll-fade-bottom", (bottom > 1 ? Math.min(depth, bottom) : 0) + "px");
       }
-      if (yM.overflow > 4 && yM.rect.width > 0 && yM.rect.height > 0) {
+      if (yM.overflow > 4 && yM.rect.width > 0 && yM.thumb > 0) {
         y.hidden = false;
+        if (options?.persistent) y.classList.add("is-on");
         y.style.width = size + "px";
         y.style.height = Math.round(yM.thumb) + "px";
         y.style.left = Math.round(yM.rect.right - size - inset) + "px";
@@ -81,8 +94,9 @@
         y.hidden = true;
         y.classList.remove("is-on", "is-hot");
       }
-      if (xM.overflow > 4 && xM.rect.width > 0 && xM.rect.height > 0) {
+      if (xM.overflow > 4 && xM.rect.height > 0 && xM.thumb > 0) {
         x.hidden = false;
+        if (options?.persistent) x.classList.add("is-on");
         x.style.height = size + "px";
         x.style.width = Math.round(xM.thumb) + "px";
         x.style.top = Math.round(xM.rect.bottom - size - inset) + "px";
@@ -110,26 +124,42 @@
 
     function scheduleHide() {
       clearTimeout(hideTimer);
-      if (dragging) return;
+      if (dragging || options?.persistent) return;
       hideTimer = setTimeout(function () {
         if (dragging) return;
         y.classList.remove("is-on", "is-hot");
         x.classList.remove("is-on", "is-hot");
-      }, reduced ? 0 : 520);
+      }, 850);
     }
 
     scroller.addEventListener("scroll", function () {
-      show();
+      if (scroller.hidden) return;
+      schedulePlace();
+      if (!y.hidden) y.classList.add("is-on");
+      if (!x.hidden) x.classList.add("is-on");
+      clearTimeout(hideTimer);
       scheduleHide();
     }, { passive: true });
-    document.addEventListener("scroll", schedulePlace, true);
+    document.addEventListener("scroll", function (event) {
+      if (event.target === scroller || !(event.target instanceof Node) || !event.target.contains(scroller)) return;
+      schedulePlace();
+    }, true);
     window.addEventListener("resize", schedulePlace);
     scroller.addEventListener("load", schedulePlace, true);
     if (options && options.fade) scroller.addEventListener("input", schedulePlace);
     if (document.fonts) document.fonts.ready.then(schedulePlace);
     if (window.ResizeObserver) new ResizeObserver(schedulePlace).observe(scroller);
     if (window.MutationObserver) {
-      new MutationObserver(schedulePlace).observe(scroller, { childList: true, subtree: true, characterData: true });
+      new MutationObserver(function () {
+        if (scroller.hidden) {
+          y.hidden = true;
+          x.hidden = true;
+          y.classList.remove("is-on", "is-hot");
+          x.classList.remove("is-on", "is-hot");
+          return;
+        }
+        schedulePlace();
+      }).observe(scroller, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["hidden"] });
     }
 
     function bindDrag(thumb, name) {

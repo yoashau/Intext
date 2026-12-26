@@ -102,6 +102,9 @@ def main() -> int:
                         if not window.evaluate_js("document.getElementById('labels').hidden"):
                             raise AssertionError('Original comparison failed')
                         window.evaluate_js("document.getElementById('original').click()")
+                        if method == 'ocr':
+                            check_settings_above_overlay(app, window, wait_for)
+                            report['settingsAboveOverlay'] = True
                     else:
                         wait_for(lambda: app._popup_state and app._popup_state.get('seq') == gen and bool(app._popup_state.get('result')))
                         window = app._popup
@@ -219,6 +222,38 @@ def main() -> int:
     module.run_gui(silent=True)
     print(json.dumps(report, ensure_ascii=True))
     return 0 if report['passed'] else 1
+
+
+def check_settings_above_overlay(app, overlay, wait_for):
+    import ctypes
+    from ctypes import wintypes
+    from System import Action
+    from intext.platform_win import cursor_pos, work_area_at
+
+    settings = app._settings_window
+    left, top, right, bottom = work_area_at(*cursor_pos())
+    overlay.native.Invoke(Action(lambda: overlay.native.SetDesktopBounds(left, top, right-left, bottom-top)))
+    # Use the product's settings entry with the original view selected.
+    overlay.evaluate_js("document.getElementById('original').click();document.getElementById('model').click()")
+    wait_for(lambda: settings.native.Visible and not overlay.native.Visible)
+    user = ctypes.WinDLL('user32')
+    user.WindowFromPoint.argtypes = [wintypes.POINT]
+    user.WindowFromPoint.restype = wintypes.HWND
+    user.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user.GetAncestor.restype = wintypes.HWND
+
+    def inspect():
+        native = settings.native
+        point = wintypes.POINT(native.Left + native.Width // 2, native.Top + native.Height // 2)
+        window_at_point = user.GetAncestor(user.WindowFromPoint(point), 2)
+        if window_at_point == int(overlay.native.Handle.ToInt64()) or native.TopMost:
+            raise AssertionError("Opening settings must suspend the covering overlay and keep settings non-topmost")
+
+    settings.native.Invoke(Action(inspect))
+    app.hide_settings()
+    wait_for(lambda: not settings.native.Visible and overlay.native.TopMost)
+    if not overlay.native.Visible or not overlay.evaluate_js("document.getElementById('labels').hidden"):
+        raise AssertionError("Opening settings dropped the overlay comparison")
 
 
 if __name__ == '__main__':

@@ -33,7 +33,7 @@ class OcrTests(unittest.TestCase):
 
     def test_recognition_language_matches_the_selected_source(self):
         for source in ("auto", "zh", "zh-Hans", "en", "ja"):
-            self.assertEqual(recognition_model(source)[0], "ch")
+            self.assertEqual(recognition_model(source), ("ch", "ch_PP-OCRv5_rec_mobile.onnx"))
         self.assertEqual(recognition_model("fr")[0], "latin")
         self.assertEqual(recognition_model("ko")[0], "korean")
         self.assertEqual(recognition_model("ru")[0], "cyrillic")

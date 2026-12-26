@@ -7,7 +7,7 @@ import json
 from dataclasses import dataclass
 
 from .screenshot import OcrPage, Screenshot
-from .translate import TranslationError, cache_key, messages_for, normalize_text, system_prompt
+from .translate import MAX_TEXT_CHARS, TranslationError, cache_key, messages_for, normalize_text, system_prompt
 
 IMAGE_INSTRUCTION = (
     "Translate all readable text in the image. Preserve its reading order and structure: "
@@ -43,7 +43,10 @@ def shot_messages(source: str, target: str, *, image: str | None = None, page: O
 def parse_regions(text: str, page: OcrPage) -> dict[int, str]:
     value = text.strip()
     if value.startswith("```") and value.endswith("```"):
-        value = value.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+        inner = value[3:-3]
+        if "\n" in inner:
+            inner = inner.split("\n", 1)[1]
+        value = inner.strip()
     try:
         data = json.loads(value)
         items = data["regions"]
@@ -83,8 +86,12 @@ def translate_shot(shot: Screenshot, *, provider, cache, input_mode: str, displa
         # The request contains only text. Match selection/input translation,
         # regardless of the screenshot's pixels, position or OCR region boxes.
         identity = normalize_text(page.text)
+        if len(identity) > MAX_TEXT_CHARS:
+            raise TranslationError("识别文字过长")
         messages = messages_for(identity, provider.source, provider.target)
     else:
+        if display == "overlay" and page is not None and len(page.text) > MAX_TEXT_CHARS * 2:
+            raise TranslationError("识别文字过多，请缩小截图范围")
         identity = json.dumps({"image": hashlib.sha256(shot.png).hexdigest(), "input": input_mode, "display": display,
                                "regions": None if page is None else [{"id": r.id, "text": r.text, "box": r.box} for r in page.regions]}, ensure_ascii=False)
         if display == "overlay":

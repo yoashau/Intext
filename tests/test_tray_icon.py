@@ -1,5 +1,7 @@
 """Tray assets and the actual Windows HICON path; no desktop theme changes."""
+import base64
 import ctypes
+import re
 import struct
 import sys
 import unittest
@@ -29,6 +31,21 @@ class TrayAssetsTests(unittest.TestCase):
                 if name == "intext.ico":
                     self.assertTrue(all(value == 0 for c in range(3) for value in pixels[c::4]))
             self.assertTrue(set(range(16, 65)) <= sizes)
+
+    def test_brand_mask_css_densities(self):
+        css = (ICONS / "mark-mask.css").read_text(encoding="utf-8")
+        entries = re.findall(r'url\("data:image/png;base64,([A-Za-z0-9+/=]+)"\)\s+([0-9.]+x)', css)
+        expected = {
+            "1x": 24, "1.25x": 30, "1.5x": 36, "1.75x": 42,
+            "2x": 48, "2.25x": 54, "2.5x": 60, "3x": 72,
+        }
+        self.assertEqual({density for _, density in entries}, set(expected))
+        for b64, density in entries:
+            png = base64.b64decode(b64)
+            self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+            width, height, bit_depth, color_type = struct.unpack_from(">IIBB", png, 16)
+            size = expected[density]
+            self.assertEqual((width, height, bit_depth, color_type), (size, size, 8, 4))
 
 
 @unittest.skipUnless(sys.platform == "win32", "requires Windows HICON and GDI")

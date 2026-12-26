@@ -43,19 +43,19 @@ html, body {
   backdrop-filter: blur(20px) saturate(1.4);
   -webkit-backdrop-filter: blur(20px) saturate(1.4);
   box-shadow:
-    inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0.2)),
-    inset 0 -1px 0 light-dark(rgba(80, 54, 32, 0.06), rgba(0, 0, 0, 0.35)),
-    0 0 0 0.5px light-dark(rgba(72, 48, 28, 0.08), rgba(255, 255, 255, 0.08)),
+    inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.88), rgba(255, 255, 255, 0.12)),
+    inset 0 -1px 0 light-dark(rgba(80, 54, 32, 0.05), rgba(0, 0, 0, 0.22)),
+    inset 0 0 0 1px light-dark(rgba(72, 48, 28, 0.07), rgba(255, 255, 255, 0.07)),
     0 0 14px light-dark(rgba(72, 48, 28, 0.08), rgba(0, 0, 0, 0.22));
 }
 .glass::before {
   content: "";
   position: absolute;
   top: 0;
-  left: 18px;
-  right: 18px;
+  left: 24px;
+  right: 24px;
   height: 1px;
-  background: linear-gradient(90deg, transparent, light-dark(rgba(255,255,255,0.95), rgba(255,255,255,0.42)), transparent);
+  background: linear-gradient(90deg, transparent, light-dark(rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0.24)), transparent);
   pointer-events: none;
 }
 .glass.is-in { animation: intext-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both; }
@@ -69,7 +69,7 @@ html, body {
 .status-line { margin-left: auto; gap: 2px; min-width: 0; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .foot { margin-top: 12px; gap: 8px; flex: 0 0 auto; }
-.actions { gap: 4px; flex-shrink: 0; }
+.actions { gap: 4px; margin-left: -4px; flex-shrink: 0; }
 .content, #input {
   --scroll-fade-mask: linear-gradient(to bottom,
     transparent,
@@ -95,7 +95,7 @@ html, body {
 }
 .lang, .swap, .help { flex-shrink: 0; }
 .lang { border-radius: 6px; padding: 3px 4px; margin: 0 -4px; }
-.lang:hover { color: var(--text-primary); }
+.lang:enabled:is(:hover, :focus-visible), .lang[aria-expanded="true"], .swap[aria-expanded="true"] { color: var(--text-primary); }
 #input {
   /* Extend the scroll edge into the toolbar gaps without moving the text. */
   box-sizing: border-box; display: block; width: 100%; height: 57px; min-height: calc(1.55em + 32px); margin: -16px 0;
@@ -116,25 +116,25 @@ html, body {
 [hidden] { display: none !important; }
 .language-menu {
   position: fixed; z-index: 60; box-sizing: border-box; width: 142px;
-  padding: 5px; overflow: auto;
+  padding: 5px; overflow: auto; scroll-padding-block: 5px;
+  transform-origin: left top;
+  animation: language-menu-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes language-menu-in {
+  from { opacity: 0; transform: translateY(-4px) scale(0.98); }
+  to { opacity: 1; transform: none; }
 }
 .language-option {
   display: flex; align-items: center; gap: 6px; box-sizing: border-box; width: 100%; height: 30px; padding: 0 8px;
   border-radius: 7px; text-align: left;
 }
-.lang, .model, button {
+.lang, button {
   font: inherit;
   font-size: 14px;
   line-height: 1.35;
   font-weight: 450;
   color: var(--text-secondary);
 }
-.model {
-  font-size: 13px;
-  font-weight: 480;
-  color: var(--text-tertiary);
-}
-.model { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; border-radius: 4px; }
 .result, .source { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 .result {
   min-height: 1.5em;
@@ -157,7 +157,7 @@ html, body {
   line-height: 1.55;
   color: var(--text-tertiary);
 }
-.source:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
+:root .source:focus-visible { background: var(--focus-fill); outline-offset: -2px; border-radius: 4px; }
 button, img, svg { -webkit-user-drag: none; }
 .result, .source { user-select: text; -webkit-user-select: text; cursor: text; }
 button { background: transparent; border: 0; margin: 0; padding: 0; color: inherit; }
@@ -185,20 +185,11 @@ button { background: transparent; border: 0; margin: 0; padding: 0; color: inher
 .iconbtn svg { width: 18px; height: 18px; }
 .iconbtn:enabled:is(:hover, :focus-visible):not(.is-copied):not(.is-copy-failed),
 .swap:enabled:is(:hover, :focus-visible) { color: var(--text-primary); }
-.iconbtn.is-copied { color: var(--success-ink); }
-.iconbtn.is-copy-failed { color: var(--warning-ink); }
 .iconbtn:hover:enabled, .swap:hover:enabled, .lang:hover:enabled { background: var(--control-hover); }
-.model { padding: 4px 6px; margin-right: -6px; border-radius: 6px; }
-.model:hover { background: var(--control-hover); color: var(--text-primary); }
-.model:active { background: var(--control-pressed); color: var(--text-primary); }
 .lang[aria-expanded="true"], .swap[aria-expanded="true"] { background: var(--control-hover); }
 .swap { border-radius: 7px; }
 button:disabled { opacity: 0.35; }
-.swap:disabled { opacity: 1; color: var(--text-tertiary); }
 #pin[aria-pressed="true"] svg .pin-head { fill: currentColor; }
-.copy-check { display: none !important; }
-.is-copied .copy-check { display: block !important; }
-.is-copied .copy-pages { display: none; }
 .submit-wait, .submit-retry { display: none !important; }
 .submit:is(.is-busy, .is-failed) .submit-icon { display: none; }
 .submit.is-busy .submit-wait, .submit.is-failed .submit-retry { display: block !important; }
@@ -209,8 +200,12 @@ button:disabled { opacity: 0.35; }
 .iconbtn.submit.is-failed { color: var(--warning-ink); }
 #retry.is-busy svg { animation: retry-turn 900ms linear infinite; }
 @keyframes retry-turn { to { transform: rotate(360deg); } }
-#input:focus { background: transparent; box-shadow: none; }
-@media (forced-colors: active) { #input:focus { outline: 2px solid Highlight; outline-offset: 1px; } }
+#input:focus { background: transparent; box-shadow: none; outline: 0; }
+@media (forced-colors: active) {
+  .glass { background: Canvas; border: 1px solid CanvasText; }
+  .glass::before { display: none; }
+  #input:focus { outline: 2px solid Highlight; outline-offset: 1px; }
+}
 .help[hidden] { display: none !important; }
 .help {
   position: relative;
@@ -228,6 +223,6 @@ button:disabled { opacity: 0.35; }
   background: var(--control-pressed);
 }
 @media (prefers-reduced-motion: reduce) {
-  .glass.is-in, .result.is-settle, #retry.is-busy svg, .submit.is-busy .submit-wait { animation: none; }
+  .glass.is-in, .result.is-settle, .language-menu, #retry.is-busy svg, .submit.is-busy .submit-wait { animation: none; }
   .iconbtn, .swap, .lang { transition: none; }
 }

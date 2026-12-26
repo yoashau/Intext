@@ -50,17 +50,25 @@ html, body {
   transition: opacity 160ms ease;
 }
 .sheet.is-scrolled .head::after { opacity: 1; }
-.brand { display: flex; align-items: center; height: 28px; }
-.wordmark {
-  margin: 0 0 0 9px;
-  font-family: "Segoe Script", Gabriola, cursive;
-  font-size: 28px;
-  line-height: 32px;
-  font-weight: 400;
-  font-style: normal;
-  letter-spacing: -0.04em;
+.brand {
+  display: inline-block;
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  background-color: var(--text-primary);
+  -webkit-mask: var(--brand-mask) center / 24px 24px no-repeat;
+  mask: var(--brand-mask) center / 24px 24px no-repeat;
 }
-.brand img { display: block; width: 28px; height: 28px; }
+.wordmark {
+  margin: 0 0 0 7px;
+  font-family: "Palatino Linotype", "Book Antiqua", "Sitka Display", Georgia, serif;
+  font-size: 25px;
+  line-height: 28px;
+  font-weight: 400;
+  font-style: italic;
+  letter-spacing: -0.015em;
+  font-kerning: normal;
+}
 .grid { display: grid; gap: 14px; }
 #fields { display: grid; gap: 4px; }
 .pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
@@ -68,7 +76,7 @@ label.field {
   display: block;
   margin-bottom: 6px;
   font-size: 15px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 22px;
   color: inherit;
 }
@@ -126,7 +134,7 @@ input[type="password"]::-ms-reveal, input[type="password"]::-ms-clear { display:
   gap: 2px;
   min-width: 0;
   font-size: 15px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 22px;
 }
 .grid > div > .name {
@@ -147,7 +155,7 @@ input[type="password"]::-ms-reveal, input[type="password"]::-ms-clear { display:
 .kicker {
   font-size: 15px;
   line-height: 22px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text-secondary);
 }
 .code {
@@ -195,7 +203,7 @@ button { font: inherit; background: transparent; border: 0; margin: 0; padding: 
   border-radius: 8px;
   color: var(--text-tertiary);
 }
-.help { width: 16px; height: 16px; margin: -1px 0; font-size: 12px; font-weight: 560; }
+.help { width: 18px; height: 18px; margin: -2px 0; padding-top: 1px; font-size: 12px; line-height: 1; font-weight: 560; }
 .iconbtn { margin-left: auto; }
 .iconbtn svg, .help svg {
   width: 15px;
@@ -208,8 +216,9 @@ button { font: inherit; background: transparent; border: 0; margin: 0; padding: 
 }
 .stash { margin-left: auto; }
 [hidden] { display: none !important; }
-.save-error { margin-left: auto; width: 28px; height: 28px; border-radius: 8px; color: var(--warning-ink); }
+.save-error { display: inline-flex; align-items: center; justify-content: center; margin-left: auto; width: 28px; height: 28px; border-radius: 8px; color: var(--warning-ink); transition: background-color 120ms ease; }
 .save-error:hover { background: var(--control-hover); }
+.save-error:active { background: var(--control-pressed); }
 .save-error:not([hidden]) + .stash { margin-left: 2px; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .switch {
@@ -229,8 +238,9 @@ button { font: inherit; background: transparent; border: 0; margin: 0; padding: 
   background: light-dark(#d0ccc7, #484644);
   box-shadow: none;
   outline: none;
-  transition: background 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: background 180ms cubic-bezier(0.22, 1, 0.36, 1), filter 120ms ease;
 }
+.switch:hover { filter: brightness(0.95); }
 .switch::after {
   content: "";
   position: absolute;
@@ -239,12 +249,14 @@ button { font: inherit; background: transparent; border: 0; margin: 0; padding: 
   width: 18px;
   height: 18px;
   border-radius: 50%;
-  background: #fff;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
-  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  background: light-dark(#fffdf9, #dcd6ce);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22), 0 0 0 1px rgba(0, 0, 0, 0.05);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 180ms ease;
 }
+.switch:active::after { transform: scale(0.92); }
 .switch[aria-checked="true"] { background: var(--enabled-fill); }
-.switch[aria-checked="true"]::after { transform: translateX(16px); }
+.switch[aria-checked="true"]::after { transform: translateX(16px); background: light-dark(#fffdf9, #f8f4ee); }
+.switch[aria-checked="true"]:active::after { transform: translateX(16px) scale(0.92); }
 .menu-btn {
   display: flex;
   align-items: center;
@@ -282,10 +294,11 @@ button { font: inherit; background: transparent; border: 0; margin: 0; padding: 
   box-sizing: border-box;
   width: 0;
   min-width: 0;
-  max-height: 240px;
+  max-height: 250px;
   padding: 5px;
   overflow-x: hidden;
   overflow-y: auto;
+  scroll-padding-block: 5px;
   scrollbar-width: none;
   animation: menu-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -356,11 +369,13 @@ button { font: inherit; background: transparent; border: 0; margin: 0; padding: 
 }
 .keycap.is-on { background: var(--control-selected); box-shadow: none; }
 .keycap.is-bad {
-  justify-content: space-between;
+  flex-direction: column;
+  gap: 0;
+  line-height: 15px;
   background: light-dark(rgba(168, 72, 48, 0.08), rgba(240, 160, 140, 0.1));
   box-shadow: inset 0 0 0 1px light-dark(rgba(156, 64, 48, 0.34), rgba(240, 178, 164, 0.38));
 }
-.keycap.is-bad .keycap-keys { text-align: left; }
+.keycap.is-bad .keycap-keys { max-width: 100%; font-size: 13px; }
 input[type="text"], input[type="password"], .menu-btn, .keycap {
   transition: background-color 120ms ease, box-shadow 120ms ease;
 }
@@ -368,13 +383,15 @@ input[type="text"]:hover, input[type="password"]:hover,
 .menu-btn:hover, .menu-btn[aria-expanded="true"], .keycap:not(.is-on):not(.is-bad):hover {
   box-shadow: inset 0 0 0 1px var(--field-hover-border);
 }
+.choice:not(.combo) > .menu-btn:active { background: var(--control-hover); }
 .keycap:active { background: var(--control-pressed); }
 .line.is-invalid input, .line.is-invalid .menu-btn, #endpoint[aria-invalid="true"] {
   background: light-dark(rgba(168, 72, 48, 0.055), rgba(240, 160, 140, 0.07));
   box-shadow: inset 0 0 0 1px light-dark(rgba(156, 64, 48, 0.34), rgba(240, 178, 164, 0.38));
 }
-:root .combo:has(:focus-visible) input.value { background: var(--field-focus-fill); }
-:root .combo .menu-btn:focus-visible { background: transparent; }
+:root .combo:has(input:focus-visible) input.value { background: var(--field-focus-fill); }
+:root .combo .menu-btn:focus-visible { background: var(--focus-fill); color: var(--text-primary); border-radius: 9px 0 0 9px; }
+:root .switch:focus-visible { box-shadow: 0 0 0 3px var(--focus-fill); }
 .line .combo input.value { width: 100%; padding-left: 26px; padding-right: 8px; }
 .line .combo .menu-btn {
   position: absolute;
@@ -393,9 +410,25 @@ input[type="text"]:hover, input[type="password"]:hover,
   box-shadow: inset 0 0 0 1px var(--field-hover-border);
 }
 @media (prefers-reduced-motion: reduce) {
-  .switch, .switch::after, input, .menu-btn, .keycap { transition: none; }
+  .switch, .switch::after, input, .menu-btn, .keycap, .save-error { transition: none; }
   .menu-pop { animation: none; }
   .head::after { transition: none; }
+}
+@media (forced-colors: active) {
+  .brand { forced-color-adjust: none; background-color: CanvasText; }
+  input[type="text"], input[type="password"], .menu-btn, .keycap, .code { border: 1px solid ButtonText; }
+  .rule { background: CanvasText; }
+  .sheet.is-scrolled .head { border-bottom: 1px solid CanvasText; }
+  .keycap.is-on { forced-color-adjust: none; border-color: Highlight; background: Highlight; color: HighlightText; }
+  .line .combo .menu-btn { border: 0; }
+  :root .combo:has(:focus-visible) { outline: 1px solid Highlight; outline-offset: 2px; border-radius: 9px; }
+  :root .combo :focus-visible { outline: 0; }
+  [aria-invalid="true"] { border-style: dashed; }
+  .switch { forced-color-adjust: none; background: Canvas; border: 1px solid ButtonText; filter: none; }
+  .switch:hover { filter: none; }
+  .switch::after { top: 1px; left: 1px; background: ButtonText; box-shadow: none; }
+  .switch[aria-checked="true"] { background: Highlight; border-color: Highlight; }
+  .switch[aria-checked="true"]::after { background: HighlightText; }
 }
 .resize {
   position: fixed;

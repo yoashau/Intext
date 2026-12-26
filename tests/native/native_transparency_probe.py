@@ -136,7 +136,10 @@ def main() -> int:
                             view.native.Show()
                             view.native.BringToFront()
                         ui(show)
-                        time.sleep(0.25)
+                        # Let the restored WebView commit two composited frames
+                        # before sampling its pixels, including at higher DPI.
+                        view.evaluate_js("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))")
+                        ctypes.WinDLL("dwmapi").DwmFlush()
 
                         def capture():
                             native = view.native
@@ -169,10 +172,18 @@ def main() -> int:
                                     "outsidePixels": pixels, "maxOutsideError": error,
                                     "maxEdgeError": edge_error,
                                     "contentVisible": content_visible, "screenshot": name}
-                            report["cases"].append(case)
-                            if error > 2 or edge_error > 2 or not content_visible:
-                                raise AssertionError(case)
-                        ui(capture)
+                            holder["case"] = case
+                        deadline = time.monotonic() + 2
+                        while True:
+                            ui(capture)
+                            case = holder["case"]
+                            if case["contentVisible"] or time.monotonic() >= deadline:
+                                break
+                            time.sleep(0.1)
+                            ctypes.WinDLL("dwmapi").DwmFlush()
+                        report["cases"].append(case)
+                        if case["maxOutsideError"] > 2 or case["maxEdgeError"] > 2 or not case["contentVisible"]:
+                            raise AssertionError(case)
             report["passed"] = True
         except Exception:
             report["error"] = traceback.format_exc()

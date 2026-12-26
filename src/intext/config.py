@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -91,12 +92,16 @@ def load_settings(path: Path | None = None) -> Settings:
         return Settings()
     if not isinstance(raw, dict):
         return Settings()
+    from .translate import LABELS
+
+    raw_source = str(raw.get("source") or "auto")
+    raw_target = str(raw.get("target") or "zh")
     settings = Settings(
         endpoint=str(raw.get("endpoint", Settings.endpoint) or ""),
         api_key=str(raw.get("api_key") or ""),
         model=str(raw.get("model") or ""),
-        source=str(raw.get("source") or "auto"),
-        target=str(raw.get("target") or "zh"),
+        source=raw_source if raw_source in LABELS else "auto",
+        target=raw_target if (raw_target in LABELS and raw_target != "auto") else "zh",
         fields=normalize_field_state(raw.get("fields")),
         hotkey=_saved_hotkey(raw.get("hotkey"), Settings.hotkey),
         shot_hotkey=_saved_hotkey(raw.get("shot_hotkey"), Settings.shot_hotkey),
@@ -123,16 +128,37 @@ def save_settings(settings: Settings, path: Path | None = None) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        for attempt in range(4):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.015 * (attempt + 1))
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+_MAX_LOG_BYTES = 512 * 1024
+_KEEP_LOG_BYTES = 128 * 1024
 
 
 def log_error(message: str) -> None:
     try:
         path = config_dir() / "intext.log"
         path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if path.is_file() and path.stat().st_size > _MAX_LOG_BYTES:
+                data = path.read_bytes()
+                tail = data[-_KEEP_LOG_BYTES:]
+                newline = tail.find(b"\n")
+                if 0 <= newline < len(tail) - 1:
+                    tail = tail[newline + 1:]
+                path.write_bytes(tail)
+        except OSError:
+            pass
         with path.open("a", encoding="utf-8") as handle:
             handle.write(message.rstrip() + "\n")
     except OSError:

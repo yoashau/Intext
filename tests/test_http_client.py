@@ -316,3 +316,152 @@ class HttpClientTests(unittest.TestCase):
                 for thread in threads:
                     thread.join(2)
                 app.cache.disk.close()
+
+
+class ProxyAndLimitsTests(unittest.TestCase):
+    def test_windows_proxy_server_parsing_handles_single_multi_trailing_and_socks(self):
+        from intext.http_client import _parse_proxy_server
+
+        self.assertEqual(
+            _parse_proxy_server('127.0.0.1:7890'),
+            {'http': 'http://127.0.0.1:7890', 'https': 'http://127.0.0.1:7890'},
+        )
+        self.assertEqual(
+            _parse_proxy_server('http=127.0.0.1:7890;https=127.0.0.1:7891;'),
+            {'http': 'http://127.0.0.1:7890', 'https': 'http://127.0.0.1:7891'},
+        )
+        self.assertEqual(
+            _parse_proxy_server('socks=127.0.0.1:10808;'),
+            {'socks': 'socks5://127.0.0.1:10808', 'http': 'socks5://127.0.0.1:10808', 'https': 'socks5://127.0.0.1:10808'},
+        )
+        self.assertEqual(_parse_proxy_server('   '), {})
+
+    def test_host_matches_bypass_supports_windows_override_and_no_proxy_rules(self):
+        from intext.http_client import _host_matches_bypass
+
+        rules = ['localhost', '127.*', '192.168.*', '172.16.0.0/12', '*zhihu.com', '*.local', '<local>', 'api.internal:8080']
+        self.assertTrue(_host_matches_bypass('localhost', 11434, rules))
+        self.assertTrue(_host_matches_bypass('127.0.0.1', 1234, rules))
+        self.assertTrue(_host_matches_bypass('192.168.1.25', 8080, rules))
+        self.assertTrue(_host_matches_bypass('172.20.10.1', 443, rules))
+        self.assertTrue(_host_matches_bypass('www.zhihu.com', 443, rules))
+        self.assertTrue(_host_matches_bypass('printer.local', 80, rules))
+        self.assertTrue(_host_matches_bypass('local', 80, rules))
+        self.assertTrue(_host_matches_bypass('intranet', 80, rules))
+        self.assertTrue(_host_matches_bypass('api.internal', 8080, rules))
+        self.assertFalse(_host_matches_bypass('api.internal', 9090, rules))
+        self.assertFalse(_host_matches_bypass('api.openai.com', 443, rules))
+        self.assertFalse(_host_matches_bypass('8.8.8.8', 443, rules))
+
+    def test_socks_fallback_prefers_http_proxy_when_socksio_unavailable(self):
+        import os
+        from unittest.mock import patch
+        from intext.http_client import _resolve_proxy_for_url
+
+        env = {'HTTP_PROXY': 'http://127.0.0.1:7890', 'HTTPS_PROXY': 'http://127.0.0.1:7890', 'ALL_PROXY': 'socks5://127.0.0.1:10808'}
+        with patch.dict(os.environ, env, clear=True), patch('intext.http_client._socks_available', return_value=False):
+            self.assertEqual(_resolve_proxy_for_url('https://api.openai.com/v1/chat/completions'), 'http://127.0.0.1:7890')
+        with patch.dict(os.environ, {'ALL_PROXY': 'socks5://127.0.0.1:10808'}, clear=True), \
+             patch('intext.http_client._socks_available', return_value=False):
+            self.assertEqual(_resolve_proxy_for_url('https://api.openai.com/v1/chat/completions'), 'socks5://127.0.0.1:10808')
+
+    def test_winhttp_pac_proxy_string_parsing(self):
+        from intext.http_client import _parse_winhttp_proxy_string
+
+        self.assertEqual(_parse_winhttp_proxy_string('PROXY 127.0.0.1:7890; DIRECT'), 'http://127.0.0.1:7890')
+        self.assertEqual(_parse_winhttp_proxy_string('HTTPS proxy.example.com:8443'), 'https://proxy.example.com:8443')
+        self.assertEqual(_parse_winhttp_proxy_string('SOCKS 127.0.0.1:10808'), 'socks5://127.0.0.1:10808')
+        self.assertIsNone(_parse_winhttp_proxy_string('DIRECT'))
+        self.assertIsNone(_parse_winhttp_proxy_string(''))
+
+    def test_dynamic_proxy_switching_uses_new_proxy_without_restart(self):
+        from unittest.mock import patch
+
+        server = LocalApi()
+        worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+        worker.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close(), worker.join(3)))
+
+        proxy_calls = []
+
+        class ProxyHandler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            def log_message(self, *_):
+                pass
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', 0))
+                self.rfile.read(length)
+                proxy_calls.append(self.server.server_port)
+                raw = json.dumps({'via': self.server.server_port, 'choices': [{'message': {'content': 'proxied'}}]}).encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        p1 = ThreadingHTTPServer(('127.0.0.1', 0), ProxyHandler)
+        p2 = ThreadingHTTPServer(('127.0.0.1', 0), ProxyHandler)
+        t1 = threading.Thread(target=p1.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+        t2 = threading.Thread(target=p2.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+        t1.start(); t2.start()
+        self.addCleanup(lambda: (p1.shutdown(), p1.server_close(), t1.join(3), p2.shutdown(), p2.server_close(), t2.join(3)))
+
+        active_proxy = [None]
+        client = PooledHttpClient(trust_env=True)
+        self.addCleanup(client.close)
+
+        def fake_resolve(_url):
+            return True, active_proxy[0], None, False
+
+        with patch('intext.http_client._resolve_static_proxy_for_url', side_effect=fake_resolve):
+            r_direct = client.post_json(server.url + '/echo', {}, {'value': 'd'}, 3)
+            self.assertEqual(r_direct['value'], 'd')
+            active_proxy[0] = f'http://127.0.0.1:{p1.server_port}'
+            r_p1 = client.post_json('http://model.invalid/v1/chat/completions', {}, {'value': '1'}, 3)
+            self.assertEqual(r_p1['via'], p1.server_port)
+            active_proxy[0] = f'http://127.0.0.1:{p2.server_port}'
+            r_p2 = client.post_json('http://model.invalid/v1/chat/completions', {}, {'value': '2'}, 3)
+            self.assertEqual(r_p2['via'], p2.server_port)
+            active_proxy[0] = None
+            r_direct2 = client.post_json(server.url + '/echo', {}, {'value': 'd2'}, 3)
+            self.assertEqual(r_direct2['value'], 'd2')
+        self.assertEqual(proxy_calls, [p1.server_port, p2.server_port])
+        self.assertIn(None, client._clients)
+        self.assertNotIn(f'http://127.0.0.1:{p1.server_port}', client._clients)
+
+    def test_oversized_response_is_rejected(self):
+        import httpx
+        from intext.http_client import MAX_RESPONSE_BYTES
+
+        class HugeStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                chunk = b'a' * (1024 * 1024)
+                for _ in range((MAX_RESPONSE_BYTES // len(chunk)) + 2):
+                    yield chunk
+
+        client = PooledHttpClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=HugeStream())), trust_env=False)
+        self.addCleanup(client.close)
+        with self.assertRaisesRegex(TranslationError, '模型返回内容过大'):
+            client.post_json('https://example.test', {}, {}, 3)
+
+    def test_proxy_and_ssl_errors_have_actionable_messages(self):
+        import ssl
+        import httpx
+
+        proxy_client = PooledHttpClient(
+            transport=httpx.MockTransport(lambda req: (_ for _ in ()).throw(httpx.ProxyError('boom', request=req))),
+            trust_env=False,
+        )
+        self.addCleanup(proxy_client.close)
+        with self.assertRaisesRegex(TranslationError, '无法连接代理服务器'):
+            proxy_client.post_json('https://example.test', {}, {}, 2)
+
+        def raise_ssl(req):
+            cause = ssl.SSLCertVerificationError('cert failed')
+            err = httpx.ConnectError('tls failed', request=req)
+            err.__cause__ = cause
+            raise err
+
+        ssl_client = PooledHttpClient(transport=httpx.MockTransport(raise_ssl), trust_env=False)
+        self.addCleanup(ssl_client.close)
+        with self.assertRaisesRegex(TranslationError, 'TLS 证书验证失败'):
+            ssl_client.post_json('https://example.test', {}, {}, 2)

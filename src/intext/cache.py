@@ -217,3 +217,9 @@ class TieredCache(LoadingCache):
             self.disk.put(key, value)
         except sqlite3.Error as exc:
             log_error(f"cache write failed: {exc}")
+
+    def close(self) -> None:
+        try:
+            self.disk.close()
+        except sqlite3.Error as exc:
+            log_error(f"cache close failed: {exc}")

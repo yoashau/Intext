@@ -3,7 +3,7 @@ name = "intext"
 version = "0.2.5"
 description = "Windows selection translator"
 requires-python = ">=3.11"
-dependencies = ["httpx>=0.28,<1"]
+dependencies = ["httpx[socks]>=0.28,<1"]
 
 [project.optional-dependencies]
 windows = [

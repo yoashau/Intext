@@ -76,6 +76,13 @@ def _bind() -> None:
     bind(gdi32, "GdiFlush", wintypes.BOOL)
     bind(user32, "ShowWindow", wintypes.BOOL, H, I)
     bind(user32, "UpdateWindow", wintypes.BOOL, H)
+    bind(user32, "ReleaseCapture", wintypes.BOOL)
+    bind(user32, "PostQuitMessage", None, I)
+    bind(user32, "GetSystemMetrics", I, I)
+    try:
+        bind(user32, "GetDpiForSystem", U)
+    except AttributeError:
+        pass
 
 
 def virtual_screen() -> tuple[int, int, int, int]:
@@ -192,16 +199,78 @@ def _hint_image(scale: float, light: bool):
 
 
 
+def _selection_preview(image):
+    """Lift deep shadows inside the drag preview so black separates from black."""
+    from PIL import ImageChops
+
+    # Fade the lift to zero at luma 56. Equal RGB offsets keep black neutral.
+    lift = image.convert("L").point([max(0, (56 - luma) // 2) for luma in range(256)])
+    if lift.getbbox() is None:
+        return image
+    return ImageChops.add(image, lift.convert("RGB"))
+
+
+def _preview_surface_from(original: _Surface) -> _Surface | None:
+    """Build the shadow-lifted preview DIB directly from BGRX memory."""
+    gdi32.GdiFlush()
+    width, height = original.width, original.height
+    total = width * height * 4
+    src_buf = (ctypes.c_ubyte * total).from_address(original.bits.value)
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        from PIL import Image
+
+        frozen = Image.frombytes("RGB", (width, height), src_buf, "raw", "BGRX")
+        preview = _selection_preview(frozen)
+        if preview is frozen:
+            return None
+        return _Surface((width, height), preview.tobytes("raw", "BGRX"))
+
+    src = np.frombuffer(src_buf, dtype=np.uint8).reshape((height, width, 4))
+    lut = np.array([max(0, (56 - luma) // 2) for luma in range(256)], dtype=np.uint8)
+    revealed = None
+    dst = None
+    strip_rows = 512
+    try:
+        for y0 in range(0, height, strip_rows):
+            y1 = min(height, y0 + strip_rows)
+            chunk = src[y0:y1]
+            gray = cv2.cvtColor(chunk, cv2.COLOR_BGRA2GRAY)
+            lift = cv2.LUT(gray, lut)
+            if not cv2.countNonZero(lift):
+                if dst is not None:
+                    dst[y0:y1] = chunk
+                continue
+            if revealed is None:
+                revealed = _Surface((width, height))
+                dst_buf = (ctypes.c_ubyte * total).from_address(revealed.bits.value)
+                dst = np.frombuffer(dst_buf, dtype=np.uint8).reshape((height, width, 4))
+                if y0 > 0:
+                    dst[:y0] = src[:y0]
+            lift_bgrx = cv2.cvtColor(lift, cv2.COLOR_GRAY2BGRA)
+            lift_bgrx[:, :, 3] = 0
+            cv2.add(chunk, lift_bgrx, dst=dst[y0:y1])
+        return revealed
+    except Exception:
+        if revealed is not None:
+            revealed.close()
+        raise
+
+
 def select_region(image=None, rect=None) -> Selection | None:
     """Drag a rectangle; hold Ctrl to switch the current drag to freehand."""
     from contextlib import ExitStack
-    from .platform_win import apps_use_light_theme, cursor_pos, work_area_at
+    from .platform_win import apps_use_light_theme, cursor_pos, monitor_dpi_at, work_area_at
+    from .selection_win import FreehandFill
 
     rect = rect or virtual_screen()
     image = image or screen_image(rect)
     base, size = rect[:2], rect[2:]
-    scale = max(1.0, user32.GetDpiForSystem() / 96.0)
-    work = work_area_at(*cursor_pos())
+    cursor_point = cursor_pos()
+    scale = max(1.0, monitor_dpi_at(*cursor_point) / 96.0)
+    work = work_area_at(*cursor_point)
     hint, hint_pixels = _hint_image(scale, apps_use_light_theme())
     hint_x = (work[0] + work[2] - hint.width) // 2 - base[0]
     hint_y = work[1] - base[1] + round(24 * scale)
@@ -222,7 +291,19 @@ def select_region(image=None, rect=None) -> Selection | None:
             resources.callback(value.close)
             return value
 
-        original = image if isinstance(image, _Surface) else surface(size, image.tobytes("raw", "BGRX"))
+        if isinstance(image, _Surface):
+            original = image
+            preview_surface = _preview_surface_from(original)
+            if preview_surface is not None:
+                resources.callback(preview_surface.close)
+                revealed = preview_surface
+            else:
+                revealed = original
+        else:
+            original = surface(size, image.tobytes("raw", "BGRX"))
+            preview = _selection_preview(image)
+            revealed = original if preview is image else surface(size, preview.tobytes("raw", "BGRX"))
+            del preview
         dimmed = surface(size)
         gdi32.BitBlt(dimmed.dc, 0, 0, *size, None, 0, 0, 0x00000042)  # BLACKNESS
         if not alpha_blend(dimmed.dc, 0, 0, *size, original.dc, 0, 0, *size, 122 << 16):
@@ -273,10 +354,8 @@ def select_region(image=None, rect=None) -> Selection | None:
             shape = shape_points()
             if down and freehand and len(shape) >= 3:
                 if freehand_fill is None:
-                    from .selection_win import FreehandFill
-
                     gdi32.GdiFlush()
-                    freehand_fill = FreehandFill(original)
+                    freehand_fill = FreehandFill(revealed)
                     resources.callback(freehand_fill.close)
                 freehand_fill.draw(frame.dc, shape, (x, y, width, height))
             elif down and len(shape) >= 3:
@@ -285,7 +364,7 @@ def select_region(image=None, rect=None) -> Selection | None:
                 saved = gdi32.SaveDC(frame.dc)
                 try:
                     gdi32.SelectClipRgn(frame.dc, region)
-                    gdi32.BitBlt(frame.dc, x, y, width, height, original.dc, x, y, 0x00CC0020)
+                    gdi32.BitBlt(frame.dc, x, y, width, height, revealed.dc, x, y, 0x00CC0020)
                 finally:
                     gdi32.RestoreDC(frame.dc, saved)
                     gdi32.DeleteObject(region)

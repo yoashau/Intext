@@ -13,9 +13,10 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 
-user32 = ctypes.windll.user32
-gdi32 = ctypes.windll.gdi32
-kernel32 = ctypes.windll.kernel32
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
 
 CORNER_DIP = 22
 RIM = 4
@@ -299,7 +300,6 @@ def _prepare_owner(hwnd: int) -> None:
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         )
-    dwmapi = ctypes.windll.dwmapi
     dwmapi.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
     value = ctypes.c_int(DWMWCP_DONOTROUND)
     dwmapi.DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(value), 4)
@@ -324,7 +324,7 @@ def _ensure_class() -> None:
     _CLASS.lpfnWndProc = _CLASS_PROC
     _CLASS.lpszClassName = "IntextSmoothFrame"
     atom = user32.RegisterClassW(ctypes.byref(_CLASS))
-    error = kernel32.GetLastError()
+    error = ctypes.get_last_error()
     if not atom and error not in (0, ERROR_CLASS_ALREADY_EXISTS):
         _log(f"smooth-frame class failed {error}")
 
@@ -426,16 +426,20 @@ def _sync(hwnd: int, force: bool) -> None:
         _hide_overlay(hwnd)
         return
     dpi = int(user32.GetDpiForWindow(hwnd) or 96)
-    radius = max(12, int(round(CORNER_DIP * dpi / 96)))
+    scale = max(1.0, dpi / 96.0)
+    radius = max(12, int(round(CORNER_DIP * scale)))
     radius = min(radius, width // 2 - 2, height // 2 - 2)
-    color = _LIGHT if frame["light"] else _DARK
+    inset = max(REGION_INSET, int(round(REGION_INSET * scale)))
+    rim = max(RIM, int(round(RIM * scale)))
+    light = bool(frame["light"])
+    color = _LIGHT if light else _DARK
     size_changed = frame["size"] != (width, height) or frame["dpi"] != dpi or frame["color"] != color
     _BUSY = True
     try:
         # Rebuilding the region on every move makes dragging stutter. Only
         # redo it when the size, scale, or theme actually changes.
         if force or size_changed:
-            _clip_owner(hwnd, width, height, radius)
+            _clip_owner(hwnd, width, height, radius, inset=inset)
             _paint(
                 overlay,
                 int(rect.left),
@@ -444,6 +448,9 @@ def _sync(hwnd: int, force: bool) -> None:
                 height,
                 radius,
                 color,
+                rim=rim,
+                scale=scale,
+                light=light,
                 show=bool(user32.IsWindowVisible(hwnd)),
             )
             frame["size"] = (width, height)
@@ -470,8 +477,7 @@ def _sync(hwnd: int, force: bool) -> None:
             _sync(hwnd, force=False)
 
 
-def _clip_owner(hwnd: int, width: int, height: int, radius: int) -> None:
-    inset = REGION_INSET
+def _clip_owner(hwnd: int, width: int, height: int, radius: int, *, inset: int = REGION_INSET) -> None:
     corner = max(1, radius - inset)
     region = gdi32.CreateRoundRectRgn(
         inset,
@@ -487,10 +493,23 @@ def _clip_owner(hwnd: int, width: int, height: int, radius: int) -> None:
         gdi32.DeleteObject(region)
 
 
-def _paint(overlay: int, x: int, y: int, width: int, height: int, radius: int, color: tuple[int, int, int], *, show: bool = True) -> None:
-    from System.Drawing import Bitmap, Color, Graphics, RectangleF, SolidBrush
+def _paint(
+    overlay: int,
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    radius: int,
+    color: tuple[int, int, int],
+    *,
+    rim: int = RIM,
+    scale: float = 1.0,
+    light: bool = True,
+    show: bool = True,
+) -> None:
+    from System.Drawing import Bitmap, Color, Graphics, Pen, RectangleF, SolidBrush
     from System.Drawing.Drawing2D import CompositingMode, CompositingQuality, PixelOffsetMode, SmoothingMode
-    from System.Drawing.Imaging import ImageLockMode, PixelFormat
+    from System.Drawing.Imaging import PixelFormat
 
     bitmap_w = width + PAD * 2
     bitmap_h = height + PAD * 2
@@ -501,19 +520,29 @@ def _paint(overlay: int, x: int, y: int, width: int, height: int, radius: int, c
         graphics.PixelOffsetMode = PixelOffsetMode.HighQuality
         graphics.CompositingQuality = CompositingQuality.HighQuality
         graphics.Clear(Color.FromArgb(0, 0, 0, 0))
-        rect = RectangleF(float(PAD), float(PAD), float(width - 1), float(height - 1))
+        rect = RectangleF(float(PAD), float(PAD), float(width), float(height))
         brush = SolidBrush(Color.FromArgb(255, color[0], color[1], color[2]))
-        path = _rounded(rect, radius)
+        path = _rounded(rect, float(radius))
         try:
             graphics.FillPath(brush, path)
         finally:
             path.Dispose()
             brush.Dispose()
+        stroke = max(1.0, float(scale))
+        border_rect = RectangleF(rect.X + stroke / 2.0, rect.Y + stroke / 2.0, rect.Width - stroke, rect.Height - stroke)
+        border_color = Color.FromArgb(22, 72, 48, 28) if light else Color.FromArgb(24, 255, 255, 255)
+        border_pen = Pen(border_color, stroke)
+        border_path = _rounded(border_rect, max(1.0, float(radius) - stroke / 2.0))
+        try:
+            graphics.DrawPath(border_pen, border_path)
+        finally:
+            border_path.Dispose()
+            border_pen.Dispose()
         graphics.SmoothingMode = getattr(SmoothingMode, "None")
         graphics.CompositingMode = CompositingMode.SourceCopy
-        hole = RectangleF(rect.X + RIM, rect.Y + RIM, rect.Width - RIM * 2, rect.Height - RIM * 2)
+        hole = RectangleF(rect.X + rim, rect.Y + rim, rect.Width - rim * 2, rect.Height - rim * 2)
         clear = SolidBrush(Color.FromArgb(0, 0, 0, 0))
-        hole_path = _rounded(hole, max(1, radius - RIM))
+        hole_path = _rounded(hole, max(1.0, float(radius - rim)))
         try:
             graphics.FillPath(clear, hole_path)
         finally:
@@ -527,11 +556,11 @@ def _paint(overlay: int, x: int, y: int, width: int, height: int, radius: int, c
     user32.ShowWindow(overlay, 8 if show else 0)
 
 
-def _rounded(rect, radius: int):
+def _rounded(rect, radius: float):
     from System.Drawing.Drawing2D import GraphicsPath
 
     path = GraphicsPath()
-    diameter = float(min(radius * 2, rect.Width, rect.Height))
+    diameter = float(min(radius * 2.0, rect.Width, rect.Height))
     path.AddArc(rect.X, rect.Y, diameter, diameter, 180.0, 90.0)
     path.AddArc(rect.Right - diameter, rect.Y, diameter, diameter, 270.0, 90.0)
     path.AddArc(rect.Right - diameter, rect.Bottom - diameter, diameter, diameter, 0.0, 90.0)
@@ -565,7 +594,7 @@ def _blit(hwnd: int, x: int, y: int, bitmap) -> None:
         if not dib or not bits.value:
             bitmap.UnlockBits(data)
             data = None
-            _log(f"smooth-frame dib failed {kernel32.GetLastError()}")
+            _log(f"smooth-frame dib failed {ctypes.get_last_error()}")
             return
         ctypes.memmove(bits, int(data.Scan0.ToInt64()), width * height * 4)
         bitmap.UnlockBits(data)
@@ -587,7 +616,7 @@ def _blit(hwnd: int, x: int, y: int, bitmap) -> None:
             ULW_ALPHA,
         )
         if not ok:
-            _log(f"smooth-frame blit failed {kernel32.GetLastError()}")
+            _log(f"smooth-frame blit failed {ctypes.get_last_error()}")
         gdi32.SelectObject(memory, old)
     finally:
         if data is not None:
@@ -601,6 +630,7 @@ def _blit(hwnd: int, x: int, y: int, bitmap) -> None:
 
 
 def _drop(hwnd: int) -> None:
+    _HOOKS[:] = [item for item in _HOOKS if item[0] != hwnd]
     frame = _FRAMES.pop(hwnd, None)
     if not frame:
         return

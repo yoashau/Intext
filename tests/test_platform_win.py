@@ -308,6 +308,28 @@ class WindowsSelectionTests(unittest.TestCase):
             app._sync_taskbar(settings, False)
         self.assertEqual([call.args for call in taskbar.call_args_list], [(1, False), (2, True), (2, False)])
 
+    def test_await_clipboard_accepts_null_owner_but_rejects_other_process(self):
+        null_owner = self.platform._ClipboardSnapshot('from-uwp', (2, 0))
+        other_owner = self.platform._ClipboardSnapshot('from-other', (2, 201))
+        with patch.object(self.platform, 'focused_hwnd', return_value=100), \
+             patch.object(self.platform, '_window_process', side_effect=lambda hwnd: hwnd // 100), \
+             patch.object(self.platform, '_clipboard_snapshot', return_value=null_owner):
+            self.assertEqual(self.platform._await_clipboard(0.05, original=(1, 999), focus=100, process=1), null_owner)
+        with patch.object(self.platform, 'focused_hwnd', return_value=100), \
+             patch.object(self.platform, '_window_process', side_effect=lambda hwnd: hwnd // 100), \
+             patch.object(self.platform, '_clipboard_snapshot', return_value=other_owner):
+            self.assertIsNone(self.platform._await_clipboard(0.01, original=(1, 999), focus=100, process=1))
+
+    def test_smooth_frame_bind_does_not_pollute_shared_windll_user32(self):
+        import ctypes
+        from intext import smooth_frame
+
+        shared = ctypes.windll.user32
+        before = (shared.SetWindowPos.argtypes, shared.GetWindowRect.argtypes)
+        smooth_frame._bind()
+        self.assertEqual((shared.SetWindowPos.argtypes, shared.GetWindowRect.argtypes), before)
+        self.assertIsNot(smooth_frame.user32, shared)
+
 
 if __name__ == "__main__":
     unittest.main()

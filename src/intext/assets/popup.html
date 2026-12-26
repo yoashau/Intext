@@ -13,10 +13,10 @@
   <div class="stage">
     <div class="glass" id="panel" role="region" aria-label="翻译">
       <div class="row">
-        <button type="button" class="lang" id="from" aria-label="原文语言" aria-haspopup="listbox" aria-expanded="false">英语</button>
+        <button type="button" class="lang" id="from" aria-label="原文语言" aria-haspopup="listbox" aria-expanded="false" aria-controls="languages">英语</button>
         <button type="button" class="swap" id="swap" aria-label="对调语言" data-tooltip="对调语言">
         </button>
-        <button type="button" class="lang" id="to" aria-label="译文语言" aria-haspopup="listbox" aria-expanded="false">简体中文</button>
+        <button type="button" class="lang" id="to" aria-label="译文语言" aria-haspopup="listbox" aria-expanded="false" aria-controls="languages">简体中文</button>
         <span class="status-line">
           <button type="button" class="help" id="status-help" hidden aria-label="说明"><span aria-hidden="true">?</span><span class="tip" id="status-tip"></span></button>
           <button type="button" class="window-dot" id="dismiss" aria-label="关闭翻译" data-tooltip="关闭翻译"></button>
@@ -47,6 +47,7 @@
           <button type="button" class="iconbtn" id="copy" aria-label="复制" data-tooltip="复制">
             <svg class="copy-pages" viewBox="0 0 20 20" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M5 13a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2"/></svg>
             <svg class="copy-check" viewBox="0 0 20 20" aria-hidden="true"><path d="m4.5 10 3.7 3.7 7.3-7.4"/></svg>
+            <svg class="copy-warning" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M10 6.8v3.6m0 2.7v.1"/></svg>
           </button>
           <button type="button" class="iconbtn" id="cancel-edit" hidden aria-label="取消修改" data-tooltip="取消修改（Esc）">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 6 8 8M14 6l-8 8"/></svg>
@@ -55,7 +56,8 @@
             <svg viewBox="0 0 20 20" aria-hidden="true"><path class="pin-head" d="M7 3h6l-1 4.5 2 2.5v2H6v-2l2-2.5Z"/><path d="M10 12v5"/></svg>
           </button>
         </div>
-        <button type="button" class="model" id="model" aria-label="请求设置" data-tooltip="请求设置"></button>
+        <span class="action-warning" id="action-warning" aria-hidden="true" hidden></span>
+        <button type="button" class="model" id="model" aria-label="请求设置" data-tooltip="请求设置"><span class="model-name"></span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h5m4 0h5M3 14h9m4 0h1m-7-10v4m4 4v4"/></svg></button>
       </div>
     </div>
   </div>

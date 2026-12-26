@@ -4,16 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Intext</title>
+  <link rel="stylesheet" href="icons/mark-mask.css">
   <link rel="stylesheet" href="settings.css">
   <link rel="stylesheet" href="shared/controls.css">
 </head>
 <body>
   <form class="sheet" id="sheet" autocomplete="off">
     <div class="head">
-      <picture class="brand">
-        <source srcset="icons/mark-light.png" media="(prefers-color-scheme: dark)">
-        <img src="icons/mark.png" alt="" draggable="false" width="28" height="28">
-      </picture>
+      <span class="brand" aria-hidden="true"></span>
       <h1 class="wordmark" lang="en">Intext</h1>
       <button type="button" class="save-error" id="save-error" hidden aria-label="保存失败，点击重试" data-tooltip="设置未能保存，点击重试。">!</button>
       <button type="button" class="stash window-dot" id="stash" aria-label="收到托盘" data-tooltip="收到托盘">

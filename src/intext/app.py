@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import sys
 import threading
@@ -43,6 +44,8 @@ def _js(payload: object) -> str:
 
 
 def _boot(message: str) -> None:
+    if not os.environ.get("INTEXT_DEBUG_LOG"):
+        return
     try:
         path = config_dir() / "boot.log"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -213,6 +216,7 @@ class App:
         self._settings_requested: bool | None = None
         self._settings_visibility_generation = 0
         self._settings_visibility_lock = threading.Lock()
+        self._settings_suspended = []
         self._tray_menu = None
         self._tray_ready = False
         self._tray_pending = None
@@ -226,7 +230,9 @@ class App:
         self._resize_token = 0
         self._hold_show = False
         self._show_epoch = 0
-        self._ui_refs: list = []
+        self._popup_placed = False
+        self._shot_placed = False
+        self._icon_path_applied: str | None = None
 
     def icon_path(self) -> Path:
         from .platform_win import system_uses_light_theme
@@ -348,9 +354,10 @@ class App:
             shot = capture_shot()
             if shot is not None:
                 captured = True
-                self._next_generation()
+                shot_gen = self._next_generation()
                 self._last_shot, self._last_text, self._shot_page = shot, "", None
-                self._shot_context = deepcopy(self.settings)
+                shot_context = deepcopy(self.settings)
+                self._shot_context = shot_context
         except Exception as exc:
             log_error(traceback.format_exc())
             _boot("shot-failed")
@@ -364,15 +371,16 @@ class App:
             self._selecting.release()
             if not captured:
                 if was_visible:
-                    self._reveal(dict(self._popup_state or self._base_state(self._last_text)))
+                    self._popup_requested = True
+                    self._push(dict(self._popup_state or self._base_state(self._last_text)), enter=not self._pinned)
                 else:
                     self._show_epoch += 1
                 if self._shot_requested and self._shot_state:
-                    self._push_shot(self._shot_state, reveal=True)
+                    self._push_shot(self._shot_state, reveal=True, reposition=False)
         if captured:
-            self._start_shot(self._gen, self._shot_context)
+            self._start_shot(shot_gen, shot_context, new_capture=True)
 
-    def _start_shot(self, gen: int, settings, *, use_cache: bool = True) -> None:
+    def _start_shot(self, gen: int, settings, *, use_cache: bool = True, new_capture: bool = False) -> None:
         if gen != self._gen:
             return
         shot = self._last_shot
@@ -382,7 +390,7 @@ class App:
             self.hide()
             self._push_shot({"seq": gen, "image": shot.data_url, "width": shot.selection.rect[2],
                              "height": shot.selection.rect[3], "blocks": [], "busy": True,
-                             "model": settings.model, "status": "正在识别…"}, reveal=True)
+                             "model": settings.model, "status": "正在识别…"}, reveal=True, reposition=new_capture)
         else:
             self.hide_shot()
             state = self._recognizing_state()
@@ -409,12 +417,15 @@ class App:
                 return
             page = None
             if settings.shot_input == "ocr" or settings.shot_display == "overlay":
+                from .ocr import recognition_model
+
+                model_lang = recognition_model(settings.source)[0]
                 cached_page = self._shot_page
-                page = cached_page[1] if cached_page and cached_page[0] == settings.source else recognize(
+                page = cached_page[1] if cached_page and cached_page[0] == model_lang else recognize(
                     shot, settings.source, cancelled=lambda: gen != self._gen)
                 if gen != self._gen:
                     return
-                self._shot_page = (settings.source, page)
+                self._shot_page = (model_lang, page)
                 state["source"] = page.text
             if gen != self._gen:
                 return
@@ -425,7 +436,18 @@ class App:
                 self._push_shot({"seq": gen, "image": shot.data_url, "width": shot.selection.rect[2],
                                  "height": shot.selection.rect[3], "blocks": [], "busy": True,
                                  "model": settings.model, "status": "正在翻译…"})
-            request_scope, worker_scope = self._scopes_for(gen)
+            shared_key = None
+            if settings.shot_input == "ocr" and settings.shot_display == "popup" and page is not None:
+                shared_key = (cache_key(
+                    text=normalize_text(page.text),
+                    source=settings.source,
+                    target=settings.target,
+                    endpoint=settings.endpoint,
+                    model=settings.model,
+                    prompt=system_prompt(settings.source, settings.target),
+                    options=enabled_payload(settings.fields),
+                ), settings.api_key)
+            request_scope, worker_scope = self._scopes_for(gen, key=shared_key)
             provider = OpenAICompatibleProvider(endpoint=settings.endpoint, api_key=settings.api_key,
                 model=settings.model, source=settings.source, target=settings.target,
                 optional_fields=enabled_payload(settings.fields), http=self._http, cancellation=request_scope)
@@ -457,14 +479,30 @@ class App:
                 state["status"] = message
                 self._push(state, enter=False, reveal=False)
 
-    def hide_shot(self) -> None:
+    def hide_shot(self, *, release: bool = False) -> None:
         self._shot_requested = False
+        if release:
+            self._last_shot = None
+            self._shot_page = None
+            self._shot_state = None
+            self._shot_placed = False
         window = self._shot_window
         if window is not None:
             window._intext_keep_hidden = True
-            self._on_ui(window, lambda: self._hide_native(window))
 
-    def _push_shot(self, state: dict, *, reveal: bool = False) -> None:
+            def hide_and_clear():
+                if release:
+                    control = self._webview_control(window)
+                    if control is not None:
+                        try:
+                            control.ExecuteScriptAsync("if(window.intextShot&&window.intextShot.clear){window.intextShot.clear();}")
+                        except Exception:
+                            log_error(traceback.format_exc())
+                self._hide_native(window)
+
+            self._on_ui(window, hide_and_clear)
+
+    def _push_shot(self, state: dict, *, reveal: bool = False, reposition: bool = False) -> None:
         if state.get("seq") != self._gen:
             return
         state = dict(state)
@@ -483,17 +521,23 @@ class App:
             if gen != self._gen or not self._shot_requested or self._hold_show:
                 return
             if reveal:
-                from System.Drawing import Point, Size
-                from .platform_win import cursor_pos, work_area_at
+                if (reposition or not getattr(self, "_shot_placed", False)) and self._last_shot is not None:
+                    from System.Drawing import Point, Size
+                    from .platform_win import monitor_dpi_at, work_area_at
 
-                native = window.native
-                scale = float(native._scale) or 1.0
-                x, y, width, height = self._last_shot.selection.rect
-                left, top, right, bottom = work_area_at(*cursor_pos())
-                w = min(right - left, max(round(320 * scale), width + round(76 * scale)))
-                h = min(bottom - top, max(round(240 * scale), height + round(156 * scale)))
-                native.ClientSize = Size(w, h)
-                native.Location = Point(max(left, min(x - round(38 * scale), right - w)), max(top, min(y - round(74 * scale), bottom - h)))
+                    native = window.native
+                    x, y, width, height = self._last_shot.selection.rect
+                    cx, cy = x + width // 2, y + height // 2
+                    left, top, right, bottom = work_area_at(cx, cy)
+                    try:
+                        scale = monitor_dpi_at(cx, cy) / 96.0
+                    except Exception:
+                        scale = float(native._scale) or 1.0
+                    w = min(right - left, max(round(320 * scale), width + round(76 * scale)))
+                    h = min(bottom - top, max(round(240 * scale), height + round(156 * scale)))
+                    native.ClientSize = Size(w, h)
+                    native.Location = Point(max(left, min(x - round(38 * scale), right - w)), max(top, min(y - round(74 * scale), bottom - h)))
+                    self._shot_placed = True
                 window._intext_keep_hidden = False
                 self._show_native(window)
             control = self._webview_control(window)
@@ -665,6 +709,7 @@ class App:
             finally:
                 _drop_delegate(getattr(run, "callback", None))
 
+        callback = None
         try:
             from System import Func, Type
 
@@ -676,6 +721,7 @@ class App:
             else:
                 callback()
         except Exception:
+            _drop_delegate(callback)
             log_error(traceback.format_exc())
 
     def _webview_control(self, window):
@@ -734,6 +780,8 @@ class App:
             pass
         native.Show()
         try:
+            if window is self._settings_window:
+                native.BringToFront()
             native.Activate()
         except Exception:
             pass
@@ -792,6 +840,11 @@ class App:
         self._sync_outside_click_watch()
         if window is self._settings_window:
             self._hide_settings_frame(native)
+            suspended, self._settings_suspended = getattr(self, "_settings_suspended", []), []
+            for translation in suspended:
+                requested = self._popup_requested if translation is self._popup else self._shot_requested
+                if requested and not self._hold_show and not self._quitting and not translation.native.Visible:
+                    self._show_native(translation)
 
     def _hide_settings_frame(self, native) -> None:
         try:
@@ -825,11 +878,12 @@ class App:
             native = getattr(window, "native", None)
             if reveal and (enter or not getattr(native, "Visible", False)):
                 window._intext_keep_hidden = False
-                try:
-                    self._place(window)
-                except Exception:
-                    log_error(traceback.format_exc())
-                    _boot("place-failed")
+                if enter or not getattr(self, "_popup_placed", False):
+                    try:
+                        self._place(window)
+                    except Exception:
+                        log_error(traceback.format_exc())
+                        _boot("place-failed")
                 try:
                     self._show_native(window)
                 except Exception:
@@ -868,6 +922,7 @@ class App:
                 hwnd = int(moved.Handle.ToInt64())
             except Exception:
                 hwnd = 0
+        self._popup_placed = True
         if hwnd:
             from .platform_win import move_window
 
@@ -938,14 +993,15 @@ class App:
         state.update(mode="input", status="输入翻译")
         self._push(state, enter=not self._pinned)
 
-    def submit_text(self, text: str, expected_generation: int | None = None) -> bool:
+    def submit_text(self, text: str, expected_generation: int | None = None):
         if expected_generation is not None and type(expected_generation) is not int:
             return False
         if isinstance(text, str) and text.strip():
-            return self._capture(lambda: text.strip(), expected_generation=expected_generation)
+            ok = self._capture(lambda: text.strip(), expected_generation=expected_generation)
+            return (self._gen or True) if ok else False
         return False
 
-    def set_languages(self, payload: dict) -> bool:
+    def set_languages(self, payload: dict):
         from .translate import LABELS
 
         if not isinstance(payload, dict):
@@ -962,22 +1018,30 @@ class App:
         with self._settings_lock:
             if editing and expected != self._gen:
                 return False
-            settings = replace(self.settings, source=source, target=target)
+            old_settings = self.settings
+            settings = replace(old_settings, source=source, target=target)
             save_settings(settings)
+            if editing:
+                gen = self._next_generation(expected=expected)
+                if gen is None:
+                    try:
+                        save_settings(old_settings)
+                    except Exception:
+                        log_error(traceback.format_exc())
+                    return False
             self.settings = settings
             self._sync_languages()
         if editing:
-            gen = self._next_generation(expected=expected)
-            if gen is None:
-                return False
             previous = self._popup_state or {}
             if previous.get("seq") != expected or not previous.get("source"):
                 return False
             state = dict(previous)
             current = self._base_state(previous["source"])
             state.update({key: current[key] for key in ("from", "to", "sourceLang", "resultLang", "seq")})
+            state["seq"] = gen
             state.update(mode="edit", status="输入翻译")
             self._push(state, enter=False)
+            return gen
         elif previous.get("mode") == "input":
             state = self._base_state("")
             state.update(mode="input", status="输入翻译")
@@ -985,10 +1049,13 @@ class App:
         elif self._last_shot is not None:
             self.retry(use_cache=True)
         elif self._last_text:
-            self._next_generation()
-            gen = self._gen
-            self._push(self._pending_state(self._last_text), enter=False)
-            threading.Thread(target=self._finish, args=(self._last_text, gen), daemon=True).start()
+            gen = self._next_generation()
+            cached = self._cached(self._last_text) if self.settings.model else None
+            if cached is not None:
+                self._push(dict(self._result_state(self._last_text, cached.text), seq=gen), enter=False)
+            else:
+                self._push(dict(self._pending_state(self._last_text), seq=gen), enter=False)
+                threading.Thread(target=self._finish, args=(self._last_text, gen), daemon=True).start()
         return True
 
     def _sync_languages(self) -> None:
@@ -1131,10 +1198,13 @@ class App:
             self._sync_languages()
         self._last_shot = None
         self._last_text = result
-        self._next_generation()
-        gen = self._gen
-        self._push(self._pending_state(self._last_text), enter=False)
-        threading.Thread(target=self._finish, args=(self._last_text, gen), daemon=True).start()
+        gen = self._next_generation()
+        cached = self._cached(self._last_text) if self.settings.model else None
+        if cached is not None:
+            self._push(dict(self._result_state(self._last_text, cached.text), seq=gen), enter=False)
+        else:
+            self._push(dict(self._pending_state(self._last_text), seq=gen), enter=False)
+            threading.Thread(target=self._finish, args=(self._last_text, gen), daemon=True).start()
 
     def save_settings(self, payload: dict) -> dict | None:
         if not isinstance(payload, dict):
@@ -1222,7 +1292,16 @@ class App:
                 return
             from .platform_win import begin_form_resize
 
-            begin_form_resize(native, str(edge or ""), on_finished=self.remember_settings_window)
+            def on_finished(width: int, height: int) -> None:
+                self.remember_settings_window(width, height)
+                control = self._webview_control(window)
+                if control is not None:
+                    try:
+                        control.ExecuteScriptAsync("if(window.intextSettings&&window.intextSettings.endResize){window.intextSettings.endResize();}")
+                    except Exception:
+                        pass
+
+            begin_form_resize(native, str(edge or ""), on_finished=on_finished)
 
         self._on_ui(window, apply)
 
@@ -1326,6 +1405,13 @@ class App:
                 self._sync_taskbar(window, False)
                 self._hide_native(window)
                 return
+            # A topmost result can cover the entire settings window. Hide
+            # only the native surface so a pinned result can resume in place.
+            for translation in (self._popup, self._shot_window):
+                if getattr(getattr(translation, "native", None), "Visible", False):
+                    if translation not in self._settings_suspended:
+                        self._settings_suspended.append(translation)
+                    self._hide_native(translation)
             self._show_native(window)
             self._sync_taskbar(window, True)
             self._shape_settings()
@@ -1495,15 +1581,31 @@ class App:
 
         self._on_ui(window, schedule)
 
+    def refresh_theme(self) -> None:
+        self.refresh_icons()
+        self._shape_settings()
+
     def refresh_icons(self) -> None:
         path = str(self.icon_path())
+        if path == getattr(self, "_icon_path_applied", None):
+            return
+        self._icon_path_applied = path
 
         def apply(window) -> None:
             from System.Drawing import Icon
 
             native = getattr(window, "native", None)
-            if native is not None:
-                native.Icon = Icon(path)
+            if native is None:
+                return
+            old = getattr(native, "_intext_icon", None)
+            icon = Icon(path)
+            native.Icon = icon
+            native._intext_icon = icon
+            if old is not None:
+                try:
+                    old.Dispose()
+                except Exception:
+                    pass
 
         for window in (self._popup, self._settings_window, self._tray_menu, self._shot_window):
             self._on_ui(window, lambda window=window: apply(window))
@@ -1515,6 +1617,9 @@ class App:
         self._worker_scope.cancel()
         self._request_scope.cancel()
         self._http.close(wait=False)
+        close_cache = getattr(self.cache, "close", None)
+        if callable(close_cache):
+            close_cache()
         if sys.platform == "win32":
             from .shell_win import current_shell
 
@@ -1532,19 +1637,12 @@ class App:
             self._on_ui(window, apply)
 
     def preview(self) -> None:
-        self._push(
-            self._result_state(
-                "Please leave this model's request body unchanged.",
-                "请保持这个模型的请求体原样。",
-            ),
-            enter=True,
+        state = self._result_state(
+            "Please leave this model's request body unchanged.",
+            "请保持这个模型的请求体原样。",
         )
-        if self._popup is not None and not self.settings.model:
-            self._run_js(
-                self._popup,
-                "document.getElementById('model').textContent = 'gpt 6.1 sol'",
-                "preview-model",
-            )
+        state["model"] = state["model"] or "gpt 6.1 sol"
+        self._push(state, enter=True)
 
     def _sync_taskbar(self, window, visible: bool) -> None:
         native = getattr(window, "native", None)
@@ -1573,7 +1671,14 @@ class App:
             native = getattr(window, "native", None)
             if native is None:
                 return
-            smooth_window_corners(int(native.Handle.ToInt64()), apps_use_light_theme())
+            light = apps_use_light_theme()
+            try:
+                from System.Drawing import Color
+
+                native.BackColor = Color.FromArgb(247, 244, 239) if light else Color.FromArgb(28, 27, 25)
+            except Exception:
+                pass
+            smooth_window_corners(int(native.Handle.ToInt64()), light)
 
         self._on_ui(window, apply)
 
@@ -1709,7 +1814,7 @@ def run_gui(preview: bool = False, settings_only: bool = False, silent: bool = F
 
     class ShotApi:
         def hide(self):
-            app.hide_shot()
+            app.hide_shot(release=True)
 
         def retry(self):
             app.retry()
@@ -1726,7 +1831,15 @@ def run_gui(preview: bool = False, settings_only: bool = False, silent: bool = F
         def begin_resize(self, edge):
             from .platform_win import begin_form_resize
 
-            app._on_ui(app._shot_window, lambda: begin_form_resize(app._shot_window.native, str(edge), minimum=(320, 240)))
+            def notify_end(_w, _h):
+                control = app._webview_control(app._shot_window)
+                if control is not None:
+                    try:
+                        control.ExecuteScriptAsync("if(window.intextShot&&window.intextShot.endResize){window.intextShot.endResize();}")
+                    except Exception:
+                        pass
+
+            app._on_ui(app._shot_window, lambda: begin_form_resize(app._shot_window.native, str(edge), on_finished=notify_end, minimum=(320, 240)))
 
         def end_resize(self):
             from .platform_win import end_form_resize
@@ -1805,7 +1918,7 @@ def run_gui(preview: bool = False, settings_only: bool = False, silent: bool = F
     def keep_shot():
         if app._quitting:
             return True
-        app.hide_shot()
+        app.hide_shot(release=True)
         return False
 
     app._shot_window.events.closing += keep_shot
@@ -1829,7 +1942,6 @@ def run_gui(preview: bool = False, settings_only: bool = False, silent: bool = F
     app._popup.events.loaded += _on_popup_loaded(app, preview)
     app._settings_window.events.shown += lambda *_: app._shape_settings()
     app._settings_window.events.loaded += _on_settings_loaded(app, settings_only, silent)
-    app._settings_window.events.resized += lambda *_: app._shape_settings()
 
     def keep_popup():
         if app._quitting or preview:
@@ -1941,9 +2053,10 @@ def _shell(app: App) -> None:
             on_open=app.open_settings,
             on_menu=app.open_tray_menu,
             on_quit=app.quit,
-            on_theme=app.refresh_icons,
+            on_theme=app.refresh_theme,
             on_hotkeys=app.note_hotkeys,
             on_outside_click=outside_click,
+            on_network_change=app._http.reset_connections,
         )
     except Exception:
         log_error(traceback.format_exc())
