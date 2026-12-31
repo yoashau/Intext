@@ -279,13 +279,60 @@ class AppTests(unittest.TestCase):
 
         previous = object()
         self.app._last_shot = previous
-        platform = SimpleNamespace(hide_owned_window=lambda _: None, window_visible=lambda _: False)
-        capture = SimpleNamespace(capture_shot=lambda: None)
+        platform = SimpleNamespace(hide_owned_window=lambda _: False)
+        capture_mock = Mock(return_value=None)
+        capture = SimpleNamespace(capture_shot=capture_mock)
         with patch.dict(sys.modules, {"intext.platform_win": platform, "intext.capture_win": capture}):
             self.app.on_shot()
         self.assertEqual(self.app._gen, 0)
         self.assertIs(self.app._last_shot, previous)
         self.assertFalse(self.app._selecting.locked())
+        capture_mock.assert_called_once_with(wait_for_dwm=False)
+
+    def test_on_shot_waits_for_dwm_only_when_hiding_or_recently_hid_a_window(self):
+        import sys
+        import time
+
+        self.app._popup_hwnd = 101
+        self.app._shot_hwnd = 202
+        capture_mock = Mock(return_value=None)
+        capture = SimpleNamespace(capture_shot=capture_mock)
+
+        # Case 1: popup was visible -> wait_for_dwm=True
+        platform = SimpleNamespace(hide_owned_window=lambda hwnd: hwnd == 101)
+        with patch.dict(sys.modules, {"intext.platform_win": platform, "intext.capture_win": capture}):
+            self.app.on_shot()
+        capture_mock.assert_called_with(wait_for_dwm=True)
+
+        # Case 2: shot overlay was visible -> wait_for_dwm=True
+        capture_mock.reset_mock()
+        self.app._last_hidden_at = 0.0
+        platform = SimpleNamespace(hide_owned_window=lambda hwnd: hwnd == 202)
+        with patch.dict(sys.modules, {"intext.platform_win": platform, "intext.capture_win": capture}):
+            self.app.on_shot()
+        capture_mock.assert_called_with(wait_for_dwm=True)
+
+        # Case 3: neither currently visible, but a window was hidden < 100ms ago -> wait_for_dwm=True
+        capture_mock.reset_mock()
+        self.app._last_hidden_at = time.monotonic()
+        platform = SimpleNamespace(hide_owned_window=lambda _hwnd: False)
+        with patch.dict(sys.modules, {"intext.platform_win": platform, "intext.capture_win": capture}):
+            self.app.on_shot()
+        capture_mock.assert_called_with(wait_for_dwm=True)
+
+        # Case 4: nothing visible and nothing recently hidden -> wait_for_dwm=False
+        capture_mock.reset_mock()
+        self.app._last_hidden_at = 0.0
+        self.app._shot_window = SimpleNamespace(native=SimpleNamespace(Visible=False))
+        with patch.dict(sys.modules, {"intext.platform_win": platform, "intext.capture_win": capture}):
+            self.app.on_shot()
+        capture_mock.assert_called_with(wait_for_dwm=False)
+
+        # Case 5: rapid follow-up screenshot right after previous capture overlay closed -> wait_for_dwm=True
+        capture_mock.reset_mock()
+        with patch.dict(sys.modules, {"intext.platform_win": platform, "intext.capture_win": capture}):
+            self.app.on_shot()
+        capture_mock.assert_called_with(wait_for_dwm=True)
 
     def test_result_update_does_not_move_or_activate_popup(self):
         self.app._push(self.app._pending_state("hello"), enter=True)
@@ -597,14 +644,17 @@ class AppTests(unittest.TestCase):
     def test_cancelled_screenshot_preserves_pinned_popup_position(self):
         self.app._pinned = True
         self.app._popup_placed = True
+        self.app._popup_hwnd = 101
         self.app._popup_state = self.app._result_state("hello", "你好")
         self.calls.clear()
-        platform = SimpleNamespace(hide_owned_window=lambda _: None, window_visible=lambda _: True)
-        capture = SimpleNamespace(capture_shot=lambda: None)
+        platform = SimpleNamespace(hide_owned_window=lambda hwnd: hwnd == 101)
+        capture_mock = Mock(return_value=None)
+        capture = SimpleNamespace(capture_shot=capture_mock)
         with patch.dict(sys.modules, {"intext.platform_win": platform, "intext.capture_win": capture}):
             self.app.on_shot()
         self.assertNotIn("move", self.calls)
         self.assertIn("script", self.calls)
+        capture_mock.assert_called_once_with(wait_for_dwm=True)
 
     def test_set_languages_editing_returns_new_generation(self):
         self.app._last_text = "hello"

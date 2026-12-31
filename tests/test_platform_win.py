@@ -11,12 +11,20 @@ class WindowsSelectionTests(unittest.TestCase):
 
     def test_ready_clipboard_is_read_without_a_fixed_initial_delay(self):
         ready = self.platform._ClipboardSnapshot('ready', (2, 100))
-        with patch.object(self.platform, '_clipboard_snapshot', return_value=ready), \
+        with patch.object(self.platform, '_clipboard_version', return_value=ready.version), \
+             patch.object(self.platform, '_clipboard_snapshot', return_value=ready), \
              patch.object(self.platform, 'focused_hwnd', return_value=100), \
              patch.object(self.platform, '_window_process', return_value=10), \
              patch.object(self.platform.time, 'sleep') as sleep:
             self.assertEqual(self.platform._await_clipboard(0.6, original=(1, 0), focus=100, process=10), ready)
         sleep.assert_not_called()
+
+    def test_await_clipboard_skips_opening_clipboard_while_version_is_unchanged(self):
+        with patch.object(self.platform, 'focused_hwnd', return_value=100), \
+             patch.object(self.platform, '_clipboard_version', return_value=(1, 999)), \
+             patch.object(self.platform, '_clipboard_snapshot') as snapshot:
+            self.assertIsNone(self.platform._await_clipboard(0.02, original=(1, 999), focus=100, process=1))
+        snapshot.assert_not_called()
 
     def test_focus_change_while_waiting_for_hotkey_release_cannot_inject_copy(self):
         with patch.object(self.platform, 'modifiers_clear', return_value=True), \
@@ -80,6 +88,130 @@ class WindowsSelectionTests(unittest.TestCase):
             call.side_effect = None
             call.return_value = ("new selection", True)
             self.assertEqual(reader.read(), ("new selection", True))
+        reader.close()
+
+    def test_automation_reader_reuses_one_worker_thread_across_reads(self):
+        import threading
+        from intext import uia_win
+
+        threads = []
+        reader = self.platform._AutomationReader(timeout=0.5)
+        try:
+            with patch.object(uia_win, "read_selection", side_effect=lambda: (threads.append(threading.get_ident()) or "ok", True)):
+                self.assertEqual(reader.read(), ("ok", True))
+                self.assertEqual(reader.read(), ("ok", True))
+                self.assertEqual(reader.read(), ("ok", True))
+            self.assertEqual(len(threads), 3)
+            self.assertEqual(len(set(threads)), 1)
+            self.assertNotEqual(threads[0], threading.get_ident())
+        finally:
+            reader.close()
+
+    def test_uia_session_reuses_automation_client_on_worker_thread(self):
+        import threading
+        from intext import uia_win
+
+        created = []
+        released = []
+        errors = []
+        sentinel = object()
+
+        def worker():
+            try:
+                with patch.object(uia_win, "_create_automation", side_effect=lambda: created.append(1) or sentinel), \
+                     patch.object(uia_win, "_read_with_automation", return_value=("text", True)) as read_fn, \
+                     patch.object(uia_win, "_release", side_effect=lambda obj: released.append(obj)):
+                    self.assertTrue(uia_win.open_session())
+                    try:
+                        self.assertEqual(uia_win.read_selection(), ("text", True))
+                        self.assertEqual(uia_win.read_selection(), ("text", True))
+                    finally:
+                        uia_win.close_session()
+                    self.assertEqual(read_fn.call_count, 2)
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(errors, errors)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(released, [sentinel])
+
+    def test_automation_reader_recovers_after_worker_initialization_exception(self):
+        from intext import uia_win
+
+        reader = self.platform._AutomationReader(timeout=0.5)
+        attempts = []
+
+        def open_once_broken():
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise RuntimeError("transient COM failure")
+            return True
+
+        try:
+            with patch.object(uia_win, "open_session", side_effect=open_once_broken), \
+                 patch.object(uia_win, "close_session"), \
+                 patch.object(uia_win, "read_selection", return_value=("recovered", True)) as read_fn, \
+                 patch("intext.config.log_error"):
+                self.assertEqual(reader.read(), (None, True))
+                self.assertTrue(reader._pending.done())
+                self.assertEqual(reader.read(), ("recovered", True))
+                self.assertEqual(read_fn.call_count, 1)
+        finally:
+            reader.close()
+
+    def test_late_clipboard_write_at_300ms_is_captured_and_restored(self):
+        import threading
+        import time
+
+        platform = self.platform
+        original = platform._ClipboardSnapshot("previous", (1, 999))
+        captured = platform._ClipboardSnapshot("slow-app-text", (2, 101))
+        current = [original]
+
+        def delayed_send():
+            def write_later():
+                time.sleep(0.30)
+                current[0] = captured
+
+            threading.Thread(target=write_later, daemon=True).start()
+            return True
+
+        with patch.object(platform, "_automation_selection", return_value=(None, False)), \
+             patch.object(platform, "focused_hwnd", return_value=100), \
+             patch.object(platform, "_window_process", return_value=1), \
+             patch.object(platform, "_clipboard_snapshot", side_effect=lambda **_: current[0]), \
+             patch.object(platform, "_clipboard_version", side_effect=lambda: current[0].version), \
+             patch.object(platform, "_SendMessageTimeoutW", return_value=1), \
+             patch.object(platform, "modifiers_clear", return_value=True), \
+             patch.object(platform, "send_ctrl_c", side_effect=delayed_send), \
+             patch.object(platform, "set_clipboard_text") as restore:
+            self.assertEqual(platform.read_selected_text(), "slow-app-text")
+        restore.assert_called_once_with("previous", expected=captured)
+
+    def test_clipboard_timeout_does_not_mutate_clipboard_in_background(self):
+        import time
+
+        platform = self.platform
+        original = platform._ClipboardSnapshot("previous", (1, 999))
+        late = platform._ClipboardSnapshot("user-copy", (2, 101))
+        current = [original]
+
+        with patch.object(platform, "_automation_selection", return_value=(None, False)), \
+             patch.object(platform, "focused_hwnd", return_value=100), \
+             patch.object(platform, "_window_process", return_value=1), \
+             patch.object(platform, "_clipboard_snapshot", side_effect=lambda **_: current[0]), \
+             patch.object(platform, "_clipboard_version", side_effect=lambda: current[0].version), \
+             patch.object(platform, "_SendMessageTimeoutW", return_value=1), \
+             patch.object(platform, "modifiers_clear", return_value=True), \
+             patch.object(platform, "send_ctrl_c", return_value=True), \
+             patch.object(platform, "set_clipboard_text") as restore:
+            self.assertIsNone(platform.read_selected_text(wait_s=0.02))
+            current[0] = late
+            time.sleep(0.05)
+        restore.assert_not_called()
 
     def test_focus_change_during_accessibility_read_cannot_copy_or_translate_stale_text(self):
         with patch.object(self.platform, "focused_hwnd", side_effect=[100, 200]), \
@@ -313,10 +445,12 @@ class WindowsSelectionTests(unittest.TestCase):
         other_owner = self.platform._ClipboardSnapshot('from-other', (2, 201))
         with patch.object(self.platform, 'focused_hwnd', return_value=100), \
              patch.object(self.platform, '_window_process', side_effect=lambda hwnd: hwnd // 100), \
+             patch.object(self.platform, '_clipboard_version', return_value=null_owner.version), \
              patch.object(self.platform, '_clipboard_snapshot', return_value=null_owner):
             self.assertEqual(self.platform._await_clipboard(0.05, original=(1, 999), focus=100, process=1), null_owner)
         with patch.object(self.platform, 'focused_hwnd', return_value=100), \
              patch.object(self.platform, '_window_process', side_effect=lambda hwnd: hwnd // 100), \
+             patch.object(self.platform, '_clipboard_version', return_value=other_owner.version), \
              patch.object(self.platform, '_clipboard_snapshot', return_value=other_owner):
             self.assertIsNone(self.platform._await_clipboard(0.01, original=(1, 999), focus=100, process=1))
 

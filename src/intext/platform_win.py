@@ -7,6 +7,7 @@ or an image, the copy fallback is skipped. Text that is replaced is restored.
 from __future__ import annotations
 
 import ctypes
+import queue
 import threading
 import time
 from concurrent.futures import Future, TimeoutError
@@ -223,9 +224,8 @@ def window_visible(hwnd: int) -> bool:
     return bool(hwnd and _IsWindowVisible(hwnd))
 
 
-def hide_owned_window(hwnd: int) -> None:
-    if hwnd:
-        _ShowWindow(hwnd, 0)
+def hide_owned_window(hwnd: int) -> bool:
+    return bool(hwnd and _ShowWindow(hwnd, 0))
 
 
 def work_area_at(x: int, y: int) -> tuple[int, int, int, int]:
@@ -399,13 +399,13 @@ def _held_modifiers() -> tuple[int, ...]:
     return tuple(vk for vk in _MODIFIER_VKS if user32.GetAsyncKeyState(vk) & 0x8000)
 
 
-def modifiers_clear(timeout: float = 0.35) -> bool:
-    """Wait until the hotkey chord is actually up. A synthetic key-up is not enough."""
+def modifiers_clear(timeout: float = 0.10) -> bool:
+    """Wait briefly for the hotkey chord to lift before synthetic key-up."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not _modifier_down():
             return True
-        time.sleep(0.01)
+        time.sleep(0.008)
     return False
 
 
@@ -496,41 +496,122 @@ def _await_clipboard(wait_s: float, *, original: tuple[int, int],
     while True:
         if focused_hwnd() != focus:
             return None
-        current = _clipboard_snapshot()
-        if current is not None and current.version != original:
-            if focused_hwnd() == focus and (current.version[1] == 0 or _window_process(current.version[1]) == process):
-                return current
-            return None
+        # Check sequence/owner without locking the clipboard so polling does
+        # not contend with the foreground application writing its Ctrl+C copy.
+        if _clipboard_version() != original:
+            current = _clipboard_snapshot()
+            if current is not None and current.version != original:
+                if focused_hwnd() == focus and (current.version[1] == 0 or _window_process(current.version[1]) == process):
+                    return current
+                return None
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
-        time.sleep(min(0.012, remaining))
+        time.sleep(min(0.008, remaining))
 
 
 class _AutomationReader:
-    """Limit a provider call without accumulating hung background threads."""
+    """Reuse one MTA worker and bound provider calls without accumulating hung threads."""
 
-    def __init__(self, timeout: float = 1.5) -> None:
+    def __init__(self, timeout: float = 0.35) -> None:
         self.timeout = timeout
         self._lock = threading.Lock()
         self._pending: Future | None = None
+        self._queue: queue.SimpleQueue[Future | None] | None = None
+        self._worker: threading.Thread | None = None
+        self._closed = False
+
+    def _ensure_worker(self) -> queue.SimpleQueue[Future | None] | None:
+        if self._closed:
+            return None
+        if self._worker is None or not self._worker.is_alive() or self._queue is None:
+            worker_queue: queue.SimpleQueue[Future | None] = queue.SimpleQueue()
+            self._queue = worker_queue
+            self._worker = threading.Thread(
+                target=self._run, args=(worker_queue,), name="Intext UI Automation", daemon=True
+            )
+            self._worker.start()
+        return self._queue
+
+    def _run(self, worker_queue: queue.SimpleQueue[Future | None]) -> None:
+        uia_win = None
+        try:
+            from . import uia_win as module
+
+            uia_win = module
+            uia_win.open_session()
+            while True:
+                result = worker_queue.get()
+                if result is None:
+                    return
+                try:
+                    result.set_result(uia_win.read_selection())
+                except Exception as exc:
+                    result.set_exception(exc)
+        except Exception as exc:
+            # Detach this dying worker under the lock BEFORE waking callers so
+            # the next read() is guaranteed to spawn a fresh worker cleanly.
+            failed: list[Future] = []
+            with self._lock:
+                if self._worker is threading.current_thread():
+                    self._worker = None
+                    self._queue = None
+                while True:
+                    try:
+                        queued = worker_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if queued is not None and not queued.done():
+                        failed.append(queued)
+                if self._pending is not None and not self._pending.done() and self._pending not in failed:
+                    failed.append(self._pending)
+            for fut in failed:
+                if not fut.done():
+                    fut.set_exception(exc)
+        finally:
+            with self._lock:
+                if self._worker is threading.current_thread():
+                    self._worker = None
+                    self._queue = None
+            if uia_win is not None:
+                try:
+                    uia_win.close_session()
+                except Exception:
+                    pass
+
+    def warm(self) -> None:
+        with self._lock:
+            self._ensure_worker()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            worker = self._worker
+            worker_queue = self._queue
+            self._worker = None
+            self._queue = None
+            if worker is not None and worker.is_alive() and worker_queue is not None:
+                worker_queue.put(None)
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=0.5)
 
     def read(self) -> tuple[str | None, bool]:
         with self._lock:
-            if self._pending is not None and not self._pending.done():
+            if self._closed:
                 return None, True
-            result = Future()
+            if self._pending is not None and not self._pending.done():
+                if self._worker is not None and self._worker.is_alive():
+                    return None, True
+                # A crashed worker must not wedge future selections permanently.
+                self._pending.set_result((None, True))
+            result: Future = Future()
             self._pending = result
-
-            def run() -> None:
-                try:
-                    from .uia_win import read_selection
-
-                    result.set_result(read_selection())
-                except Exception as exc:
-                    result.set_exception(exc)
-
-            threading.Thread(target=run, name="Intext UI Automation", daemon=True).start()
+            worker_queue = self._ensure_worker()
+            if worker_queue is None:
+                return None, True
+            worker_queue.put(result)
         try:
             return result.result(timeout=self.timeout)
         except TimeoutError:
@@ -549,12 +630,17 @@ class _AutomationReader:
 _automation_reader = _AutomationReader()
 
 
+def warm_selection() -> None:
+    """Start the reusable UI Automation MTA worker ahead of the first hotkey."""
+    _automation_reader.warm()
+
+
 def _automation_selection() -> tuple[str | None, bool]:
     """Read accessible selections with a bounded, non-UI MTA worker."""
     return _automation_reader.read()
 
 
-def read_selected_text(wait_s: float = 0.6) -> str | None:
+def read_selected_text(wait_s: float = 0.42) -> str | None:
     """Read the focused selection without destroying a non-text clipboard."""
     initial_focus = focused_hwnd()
     text, handled = _automation_selection()
@@ -568,16 +654,16 @@ def read_selected_text(wait_s: float = 0.6) -> str | None:
             or _clipboard_version() != original.version):
         return None
     result = ctypes.c_size_t()
-    returned = _SendMessageTimeoutW(initial_focus, WM_COPY, 0, 0, SMTO_ABORTIFHUNG, 200, ctypes.byref(result))
-    captured = _await_clipboard(0 if returned else 0.2, original=original.version,
+    returned = _SendMessageTimeoutW(initial_focus, WM_COPY, 0, 0, SMTO_ABORTIFHUNG, 100, ctypes.byref(result))
+    captured = _await_clipboard(0 if returned else 0.12, original=original.version,
                                 focus=initial_focus, process=process)
     # A timed-out WM_COPY can still write later. Avoid sending a second copy.
     if captured is None and returned:
-        for release_timeout, copy_wait in ((0.35, wait_s), (0.2, 0.35)):
+        for release_timeout, copy_wait in ((0.10, wait_s), (0.06, min(wait_s, 0.15))):
             if focused_hwnd() != initial_focus or _clipboard_version() != original.version:
                 break
             if _inject_copy(release_timeout, expected_focus=initial_focus, expected_clipboard=original.version):
-                captured = _await_clipboard(copy_wait + 0.12, original=original.version,
+                captured = _await_clipboard(copy_wait, original=original.version,
                                             focus=initial_focus, process=process)
                 break
     if captured is None:

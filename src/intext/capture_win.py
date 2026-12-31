@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import itertools
 import os
+import sys
 from ctypes import wintypes
 from functools import lru_cache
 from pathlib import Path
@@ -50,6 +51,7 @@ def _bind() -> None:
          I, I, I, I, H, H, H, P)
     bind(user32, "DefWindowProcW", LRESULT, H, U, wintypes.WPARAM, wintypes.LPARAM)
     bind(user32, "GetMessageW", wintypes.BOOL, ctypes.POINTER(wintypes.MSG), H, U, U)
+    bind(user32, "PeekMessageW", wintypes.BOOL, ctypes.POINTER(wintypes.MSG), H, U, U, U)
     bind(user32, "TranslateMessage", wintypes.BOOL, ctypes.POINTER(wintypes.MSG))
     bind(user32, "DispatchMessageW", LRESULT, ctypes.POINTER(wintypes.MSG))
     bind(user32, "LoadCursorW", H, H, P)
@@ -199,63 +201,170 @@ def _hint_image(scale: float, light: bool):
 
 
 
+_SHADOW_LUT = tuple(max(0, (56 - luma) // 2) for luma in range(256))
+_CV2_REQUIRED = ("cvtColor", "LUT", "countNonZero", "add", "COLOR_BGRA2GRAY", "COLOR_GRAY2BGRA")
+_NP_REQUIRED = ("frombuffer", "array", "uint8")
+
+
+def _ready_opencv():
+    """Return (cv2, numpy) only when both modules have finished initializing."""
+    cv2 = sys.modules.get("cv2")
+    np = sys.modules.get("numpy")
+    if cv2 is None or np is None:
+        return None, None
+    if (getattr(getattr(cv2, "__spec__", None), "_initializing", False)
+            or getattr(getattr(np, "__spec__", None), "_initializing", False)):
+        return None, None
+    if (all(hasattr(cv2, name) for name in _CV2_REQUIRED)
+            and all(hasattr(np, name) for name in _NP_REQUIRED)):
+        return cv2, np
+    return None, None
+
+
 def _selection_preview(image):
     """Lift deep shadows inside the drag preview so black separates from black."""
     from PIL import ImageChops
 
     # Fade the lift to zero at luma 56. Equal RGB offsets keep black neutral.
-    lift = image.convert("L").point([max(0, (56 - luma) // 2) for luma in range(256)])
+    lift = image.convert("L").point(_SHADOW_LUT)
     if lift.getbbox() is None:
         return image
     return ImageChops.add(image, lift.convert("RGB"))
 
 
+class _PreviewBuilder:
+    """Incrementally build the shadow-lifted preview DIB in random-access row strips."""
+
+    def __init__(self, original: _Surface, *, strip_rows: int | None = None) -> None:
+        gdi32.GdiFlush()
+        self.original = original
+        self.width = original.width
+        self.height = original.height
+        self.row_bytes = self.width * 4
+        self.total = self.row_bytes * self.height
+        self.src_addr = original.bits.value
+        self.src_buf = (ctypes.c_ubyte * self.total).from_address(self.src_addr)
+        self.revealed: _Surface | None = None
+        self._dst_addr = 0
+        self._dst_arr = None
+        # Only use OpenCV when already fully initialized (e.g. after OCR).
+        # Cold-importing cv2/numpy before showing the overlay stalls the first
+        # screenshot hotkey, and a partially initialized module raises AttributeError.
+        cv2, np = _ready_opencv()
+        if cv2 is not None and np is not None:
+            self._cv2 = cv2
+            self._np = np
+            self._src_arr = np.frombuffer(self.src_buf, dtype=np.uint8).reshape((self.height, self.width, 4))
+            self._lut = np.array(_SHADOW_LUT, dtype=np.uint8)
+            default_rows = max(64, min(self.height, 2_000_000 // max(1, self.width))) if self.height > 0 else 1
+        else:
+            from PIL import Image, ImageChops
+
+            self._cv2 = None
+            self._np = None
+            self._pil_image = Image
+            self._pil_chops = ImageChops
+            self._src_view = memoryview(self.src_buf)
+            default_rows = max(64, min(self.height, 500_000 // max(1, self.width))) if self.height > 0 else 1
+        self.strip_rows = max(1, min(self.height, strip_rows)) if (strip_rows is not None and self.height > 0) else default_rows
+        self._strip_count = (self.height + self.strip_rows - 1) // self.strip_rows if (self.height > 0 and self.width > 0) else 0
+        self._strip_done = [False] * self._strip_count
+        self._remaining = self._strip_count
+        self._next_strip = 0
+        self.done = self._remaining == 0
+
+    def _ensure_revealed(self) -> None:
+        if self.revealed is not None:
+            return
+        self.revealed = _Surface((self.width, self.height))
+        self._dst_addr = self.revealed.bits.value
+        # Copy the original once so strips can be lifted in any order (idle
+        # top-to-bottom or on-demand for an early drag over dark regions).
+        ctypes.memmove(self._dst_addr, self.src_addr, self.total)
+        if self._np is not None:
+            dst_buf = (ctypes.c_ubyte * self.total).from_address(self._dst_addr)
+            self._dst_arr = self._np.frombuffer(dst_buf, dtype=self._np.uint8).reshape((self.height, self.width, 4))
+
+    def _process_strip(self, index: int) -> None:
+        if self._strip_done[index]:
+            return
+        y0 = index * self.strip_rows
+        y1 = min(self.height, y0 + self.strip_rows)
+        try:
+            if self._cv2 is not None:
+                chunk = self._src_arr[y0:y1]
+                gray = self._cv2.cvtColor(chunk, self._cv2.COLOR_BGRA2GRAY)
+                lift = self._cv2.LUT(gray, self._lut)
+                if self._cv2.countNonZero(lift):
+                    self._ensure_revealed()
+                    lift_bgrx = self._cv2.cvtColor(lift, self._cv2.COLOR_GRAY2BGRA)
+                    lift_bgrx[:, :, 3] = 0
+                    self._cv2.add(chunk, lift_bgrx, dst=self._dst_arr[y0:y1])
+            else:
+                offset = y0 * self.row_bytes
+                span = (y1 - y0) * self.row_bytes
+                frozen = self._pil_image.frombytes("RGB", (self.width, y1 - y0), self._src_view[offset:offset + span], "raw", "BGRX")
+                lift = frozen.convert("L").point(_SHADOW_LUT)
+                if lift.getbbox() is not None:
+                    self._ensure_revealed()
+                    lifted = self._pil_chops.add(frozen, lift.convert("RGB")).tobytes("raw", "BGRX")
+                    ctypes.memmove(self._dst_addr + offset, lifted, span)
+        except Exception:
+            self.close()
+            raise
+        self._strip_done[index] = True
+        self._remaining -= 1
+        if self._remaining == 0:
+            self.done = True
+
+    def ensure_range(self, top: int, bottom: int) -> _Surface:
+        """Guarantee that rows [top, bottom) are lifted and return the active source."""
+        if not self.done and self._strip_count > 0:
+            y0 = max(0, min(self.height - 1, top))
+            y1 = max(y0 + 1, min(self.height, bottom))
+            first = y0 // self.strip_rows
+            last = (y1 - 1) // self.strip_rows
+            for index in range(first, last + 1):
+                if not self._strip_done[index]:
+                    self._process_strip(index)
+        return self.revealed if self.revealed is not None else self.original
+
+    def step(self) -> bool:
+        if self.done:
+            return True
+        while self._next_strip < self._strip_count and self._strip_done[self._next_strip]:
+            self._next_strip += 1
+        if self._next_strip < self._strip_count:
+            index = self._next_strip
+            self._next_strip += 1
+            self._process_strip(index)
+        else:
+            self.done = True
+        return self.done
+
+    def take(self) -> _Surface | None:
+        surface = self.revealed
+        self.revealed = None
+        return surface
+
+    def finish(self) -> _Surface | None:
+        while not self.done:
+            self.step()
+        return self.take()
+
+    def close(self) -> None:
+        if self.revealed is not None:
+            self.revealed.close()
+            self.revealed = None
+
+
 def _preview_surface_from(original: _Surface) -> _Surface | None:
     """Build the shadow-lifted preview DIB directly from BGRX memory."""
-    gdi32.GdiFlush()
-    width, height = original.width, original.height
-    total = width * height * 4
-    src_buf = (ctypes.c_ubyte * total).from_address(original.bits.value)
+    builder = _PreviewBuilder(original)
     try:
-        import cv2
-        import numpy as np
-    except ImportError:
-        from PIL import Image
-
-        frozen = Image.frombytes("RGB", (width, height), src_buf, "raw", "BGRX")
-        preview = _selection_preview(frozen)
-        if preview is frozen:
-            return None
-        return _Surface((width, height), preview.tobytes("raw", "BGRX"))
-
-    src = np.frombuffer(src_buf, dtype=np.uint8).reshape((height, width, 4))
-    lut = np.array([max(0, (56 - luma) // 2) for luma in range(256)], dtype=np.uint8)
-    revealed = None
-    dst = None
-    strip_rows = 512
-    try:
-        for y0 in range(0, height, strip_rows):
-            y1 = min(height, y0 + strip_rows)
-            chunk = src[y0:y1]
-            gray = cv2.cvtColor(chunk, cv2.COLOR_BGRA2GRAY)
-            lift = cv2.LUT(gray, lut)
-            if not cv2.countNonZero(lift):
-                if dst is not None:
-                    dst[y0:y1] = chunk
-                continue
-            if revealed is None:
-                revealed = _Surface((width, height))
-                dst_buf = (ctypes.c_ubyte * total).from_address(revealed.bits.value)
-                dst = np.frombuffer(dst_buf, dtype=np.uint8).reshape((height, width, 4))
-                if y0 > 0:
-                    dst[:y0] = src[:y0]
-            lift_bgrx = cv2.cvtColor(lift, cv2.COLOR_GRAY2BGRA)
-            lift_bgrx[:, :, 3] = 0
-            cv2.add(chunk, lift_bgrx, dst=dst[y0:y1])
-        return revealed
+        return builder.finish()
     except Exception:
-        if revealed is not None:
-            revealed.close()
+        builder.close()
         raise
 
 
@@ -291,14 +400,14 @@ def select_region(image=None, rect=None) -> Selection | None:
             resources.callback(value.close)
             return value
 
+        preview_builder = None
         if isinstance(image, _Surface):
             original = image
-            preview_surface = _preview_surface_from(original)
-            if preview_surface is not None:
-                resources.callback(preview_surface.close)
-                revealed = preview_surface
-            else:
-                revealed = original
+            revealed = original
+            # Build the shadow-lifted preview incrementally after the overlay is
+            # already visible so the first frame never blocks on full-screen lifting.
+            preview_builder = _PreviewBuilder(original)
+            resources.callback(preview_builder.close)
         else:
             original = surface(size, image.tobytes("raw", "BGRX"))
             preview = _selection_preview(image)
@@ -348,23 +457,59 @@ def select_region(image=None, rect=None) -> Selection | None:
                 gdi32.RestoreDC(frame.dc, saved_frame)
             painted = bounds(shape_points())
 
+        def adopt_preview() -> None:
+            nonlocal revealed, preview_builder, freehand_fill
+            if preview_builder is None or not preview_builder.done:
+                return
+            ready = preview_builder.take()
+            preview_builder = None
+            if ready is not None:
+                resources.callback(ready.close)
+                revealed = ready
+                if freehand_fill is not None:
+                    freehand_fill.close()
+                    freehand_fill = None
+
+        def drop_preview_builder() -> None:
+            nonlocal preview_builder
+            if preview_builder is not None:
+                preview_builder.close()
+                preview_builder = None
+
         def draw_frame(x, y, width, height):
             nonlocal freehand_fill
             gdi32.BitBlt(frame.dc, x, y, width, height, dimmed.dc, x, y, 0x00CC0020)
             shape = shape_points()
             if down and freehand and len(shape) >= 3:
+                if preview_builder is not None:
+                    try:
+                        while not preview_builder.done:
+                            preview_builder.step()
+                        adopt_preview()
+                    except Exception:
+                        drop_preview_builder()
                 if freehand_fill is None:
                     gdi32.GdiFlush()
                     freehand_fill = FreehandFill(revealed)
                     resources.callback(freehand_fill.close)
                 freehand_fill.draw(frame.dc, shape, (x, y, width, height))
             elif down and len(shape) >= 3:
+                source_surface = revealed
+                if preview_builder is not None:
+                    try:
+                        source_surface = preview_builder.ensure_range(y, y + height)
+                        if preview_builder.done:
+                            adopt_preview()
+                            source_surface = revealed
+                    except Exception:
+                        drop_preview_builder()
+                        source_surface = original
                 polygon = (wintypes.POINT * len(shape))(*(wintypes.POINT(*p) for p in shape))
                 region = gdi32.CreatePolygonRgn(polygon, len(shape), 1)
                 saved = gdi32.SaveDC(frame.dc)
                 try:
                     gdi32.SelectClipRgn(frame.dc, region)
-                    gdi32.BitBlt(frame.dc, x, y, width, height, revealed.dc, x, y, 0x00CC0020)
+                    gdi32.BitBlt(frame.dc, x, y, width, height, source_surface.dc, x, y, 0x00CC0020)
                 finally:
                     gdi32.RestoreDC(frame.dc, saved)
                     gdi32.DeleteObject(region)
@@ -468,6 +613,21 @@ def select_region(image=None, rect=None) -> Selection | None:
             user32.SetForegroundWindow(hwnd)
             message = wintypes.MSG()
             while True:
+                if preview_builder is not None and not down:
+                    # Drain input and paint messages first; only compute one preview
+                    # strip when idle so cursor movement, drag and Esc stay responsive.
+                    if user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 0x0001):
+                        if message.message == 0x0012:
+                            break
+                        user32.TranslateMessage(ctypes.byref(message))
+                        user32.DispatchMessageW(ctypes.byref(message))
+                        continue
+                    try:
+                        if preview_builder.step():
+                            adopt_preview()
+                    except Exception:
+                        drop_preview_builder()
+                    continue
                 result = user32.GetMessageW(ctypes.byref(message), None, 0, 0)
                 if result <= 0:
                     if result < 0:
@@ -475,6 +635,8 @@ def select_region(image=None, rect=None) -> Selection | None:
                     break
                 user32.TranslateMessage(ctypes.byref(message))
                 user32.DispatchMessageW(ctypes.byref(message))
+                if preview_builder is not None and preview_builder.done and not down:
+                    adopt_preview()
             if errors:
                 raise errors[0]
             return selection
@@ -484,9 +646,14 @@ def select_region(image=None, rect=None) -> Selection | None:
             user32.UnregisterClassW(name, instance)
 
 
-def capture_shot() -> Screenshot | None:
-    # Wait for the compositor to remove Intext windows hidden by the caller.
+def _dwm_flush() -> None:
     ctypes.WinDLL("dwmapi").DwmFlush()
+
+
+def capture_shot(*, wait_for_dwm: bool = True) -> Screenshot | None:
+    if wait_for_dwm:
+        # Wait for the compositor to remove Intext windows hidden by the caller.
+        _dwm_flush()
     rect = virtual_screen()
     frozen = _screen_surface(rect)
     try:

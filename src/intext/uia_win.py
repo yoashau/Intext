@@ -1,16 +1,22 @@
-"""Read a Windows UI Automation text selection on a disposable MTA thread.
+"""Read a Windows UI Automation text selection on an MTA thread.
 
-The client has explicit provider timeouts. The caller also imposes an overall
-deadline, since a third-party provider is outside the application's control.
+The client has explicit provider timeouts and can reuse one COM MTA session on
+a dedicated worker thread so hotkeys avoid per-press COM initialization. The
+caller also imposes an overall deadline, since a third-party provider is
+outside the application's control.
 """
 
 from __future__ import annotations
 
 import ctypes
+import threading
 import uuid
 from ctypes import wintypes
 
 from .translate import MAX_TEXT_CHARS
+
+PROVIDER_TIMEOUT_MS = 150
+_STATE = threading.local()
 
 
 class GUID(ctypes.Structure):
@@ -58,25 +64,52 @@ def _success(code: int) -> bool:
     return code >= 0
 
 
-def read_selection() -> tuple[str | None, bool]:
-    """Return (text, handled); handled includes an empty or password selection."""
+def _create_automation() -> ctypes.c_void_p | None:
+    automation = ctypes.c_void_p()
+    code = ole32.CoCreateInstance(ctypes.byref(_CLSID_AUTOMATION), None, 1,
+                                  ctypes.byref(_IID_AUTOMATION2), ctypes.byref(automation))
+    if not _success(code) or not automation:
+        _release(automation)
+        return None
+    # IUIAutomation2 methods and their indices come from the Windows SDK
+    # UIAutomationClient.h; all pointers stay on this MTA thread.
+    for index in (61, 63):  # ConnectionTimeout, TransactionTimeout
+        if not _success(_method(automation, index, [wintypes.DWORD], PROVIDER_TIMEOUT_MS)):
+            _release(automation)
+            return None
+    return automation
+
+
+def open_session() -> bool:
+    """Initialize COM MTA and cache an IUIAutomation2 client on this thread."""
+    if getattr(_STATE, "session", False):
+        if not getattr(_STATE, "automation", None):
+            _STATE.automation = _create_automation()
+        return bool(_STATE.automation)
     initialized = ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
     if not _success(initialized):
-        return None, True
-    automation = ctypes.c_void_p()
+        return False
+    _STATE.session = True
+    _STATE.automation = _create_automation()
+    return bool(_STATE.automation)
+
+
+def close_session() -> None:
+    """Release the thread-local IUIAutomation2 client and uninitialize COM."""
+    if not getattr(_STATE, "session", False):
+        return
+    automation = getattr(_STATE, "automation", None)
+    _STATE.automation = None
+    _STATE.session = False
+    _release(automation)
+    ole32.CoUninitialize()
+
+
+def _read_with_automation(automation: ctypes.c_void_p) -> tuple[str | None, bool]:
     element = ctypes.c_void_p()
     pattern = ctypes.c_void_p()
     ranges = ctypes.c_void_p()
     try:
-        code = ole32.CoCreateInstance(ctypes.byref(_CLSID_AUTOMATION), None, 1,
-                                      ctypes.byref(_IID_AUTOMATION2), ctypes.byref(automation))
-        if not _success(code) or not automation:
-            return None, True
-        # IUIAutomation2 methods and their indices come from the Windows SDK
-        # UIAutomationClient.h; all pointers stay on this MTA thread.
-        for index in (61, 63):  # ConnectionTimeout, TransactionTimeout
-            if not _success(_method(automation, index, [wintypes.DWORD], 600)):
-                return None, True
         if not _success(_method(automation, 8, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(element))) or not element:
             return None, True
         is_password = wintypes.BOOL()
@@ -120,6 +153,29 @@ def read_selection() -> tuple[str | None, bool]:
         text = "\n".join(parts).strip()
         return text or None, True
     finally:
-        for obj in (ranges, pattern, element, automation):
+        for obj in (ranges, pattern, element):
             _release(obj)
+
+
+def read_selection() -> tuple[str | None, bool]:
+    """Return (text, handled); handled includes an empty or password selection."""
+    if getattr(_STATE, "session", False):
+        automation = getattr(_STATE, "automation", None)
+        if not automation:
+            automation = _create_automation()
+            _STATE.automation = automation
+        if not automation:
+            return None, True
+        return _read_with_automation(automation)
+    initialized = ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+    if not _success(initialized):
+        return None, True
+    automation = None
+    try:
+        automation = _create_automation()
+        if not automation:
+            return None, True
+        return _read_with_automation(automation)
+    finally:
+        _release(automation)
         ole32.CoUninitialize()

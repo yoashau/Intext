@@ -38,7 +38,7 @@ def main() -> int:
     buffer = io.BytesIO()
     image.save(buffer, format='PNG')
     shot = Screenshot(buffer.getvalue(), Selection((200, 200, *image.size), ()))
-    capture_win.capture_shot = lambda: shot
+    capture_win.capture_shot = lambda **_kwargs: shot
     # Keep the fixture visible while OS focus moves among the test WebViews.
     # Unpinned dismiss behavior is covered by test_app and test_dismiss.
     app = module.App(Settings(model='local-integration-fixture', source='en', pinned=True))

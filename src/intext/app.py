@@ -232,6 +232,7 @@ class App:
         self._show_epoch = 0
         self._popup_placed = False
         self._shot_placed = False
+        self._last_hidden_at = 0.0
         self._icon_path_applied: str | None = None
 
     def icon_path(self) -> Path:
@@ -341,17 +342,24 @@ class App:
         captured = False
         try:
             _boot("shot")
-            from .platform_win import hide_owned_window, window_visible
+            from .platform_win import hide_owned_window
             from .capture_win import capture_shot
 
             hwnd = self._popup_hwnd_now()
-            was_visible = window_visible(hwnd)
             self._hold_show = True
-            hide_owned_window(hwnd)
-            hide_owned_window(self._shot_hwnd)
-            if self._shot_window is not None:
+            # Read the timestamp before dispatching any hide so an async UI
+            # hide callback cannot race with our DwmFlush decision.
+            recently_hidden = (time.monotonic() - getattr(self, "_last_hidden_at", 0.0)) < 0.1
+            was_visible = bool(hide_owned_window(hwnd))
+            shot_visible = bool(hide_owned_window(self._shot_hwnd))
+            if shot_visible and self._shot_window is not None:
                 self._on_ui(self._shot_window, lambda: self._hide_native(self._shot_window))
-            shot = capture_shot()
+            try:
+                shot = capture_shot(wait_for_dwm=was_visible or shot_visible or recently_hidden)
+            finally:
+                # The native capture overlay just closed; a rapid follow-up
+                # hotkey should flush before freezing the desktop again.
+                self._last_hidden_at = time.monotonic()
             if shot is not None:
                 captured = True
                 shot_gen = self._next_generation()
@@ -480,7 +488,11 @@ class App:
                 self._push(state, enter=False, reveal=False)
 
     def hide_shot(self, *, release: bool = False) -> None:
+        window = self._shot_window
+        was_visible = bool(self._shot_requested or getattr(getattr(window, "native", None), "Visible", False))
         self._shot_requested = False
+        if was_visible:
+            self._last_hidden_at = time.monotonic()
         if release:
             self._last_shot = None
             self._shot_page = None
@@ -834,9 +846,12 @@ class App:
         if native is None:
             return
         self._reset_tooltip(window)
+        was_visible = bool(getattr(native, "Visible", False))
         if window is self._settings_window:
             self._hide_settings_frame(native)
         native.Hide()
+        if was_visible:
+            self._last_hidden_at = time.monotonic()
         self._sync_outside_click_watch()
         if window is self._settings_window:
             self._hide_settings_frame(native)
@@ -933,9 +948,12 @@ class App:
         window.move(logical_x, logical_y)
 
     def hide(self) -> None:
+        window = self._popup
+        was_visible = bool(self._popup_requested or getattr(getattr(window, "native", None), "Visible", False))
         self._popup_requested = False
         self._show_epoch += 1
-        window = self._popup
+        if was_visible:
+            self._last_hidden_at = time.monotonic()
         if window is None:
             return
         window._intext_keep_hidden = True
@@ -1971,6 +1989,7 @@ def run_gui(preview: bool = False, settings_only: bool = False, silent: bool = F
         if preview:
             return
         threading.Thread(target=_shell, args=(app,), daemon=True).start()
+        threading.Thread(target=_warm_hotkeys, daemon=True).start()
 
     webview.start(start, icon=icon)
 
@@ -2058,5 +2077,18 @@ def _shell(app: App) -> None:
             on_outside_click=outside_click,
             on_network_change=app._http.reset_connections,
         )
+    except Exception:
+        log_error(traceback.format_exc())
+
+
+def _warm_hotkeys() -> None:
+    """Preload lightweight hotkey helpers off the UI thread so first press is responsive."""
+    try:
+        from .capture_win import _hint_image
+        from .platform_win import apps_use_light_theme, cursor_pos, monitor_dpi_at, warm_selection
+
+        warm_selection()
+        scale = max(1.0, monitor_dpi_at(*cursor_pos()) / 96.0)
+        _hint_image(scale, apps_use_light_theme())
     except Exception:
         log_error(traceback.format_exc())
