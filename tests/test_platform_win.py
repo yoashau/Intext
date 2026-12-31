@@ -138,6 +138,84 @@ class WindowsSelectionTests(unittest.TestCase):
         self.assertEqual(len(created), 1)
         self.assertEqual(released, [sentinel])
 
+    def test_uia_empty_selection_falls_back_only_for_chromium_document_with_ranges(self):
+        import ctypes
+        from intext import uia_win
+
+        def simulate(*, is_password=False, count=1, text="", control_type=50030, framework="Chrome"):
+            auto, elem, pat, ranges, item = object(), object(), object(), object(), object()
+            inspected = []
+
+            def fake_method(obj, index, _argtypes, *args):
+                if obj is auto and index == 8:
+                    args[0]._obj.value = 1
+                    return 0
+                if obj is elem and index == 35:
+                    args[0]._obj.value = int(is_password)
+                    return 0
+                if obj is elem and index == 14:
+                    args[2]._obj.value = 2
+                    return 0
+                if obj is pat and index == 5:
+                    args[0]._obj.value = 3
+                    return 0
+                if obj is ranges and index == 3:
+                    args[0]._obj.value = count
+                    return 0
+                if obj is ranges and index == 4:
+                    args[1]._obj.value = 4
+                    return 0
+                if obj is item and index == 12:
+                    args[1]._obj.value = 5 if text else 0
+                    return 0
+                if obj is elem and index == 21:
+                    inspected.append("control_type")
+                    args[0]._obj.value = control_type
+                    return 0
+                raise AssertionError(f"unexpected call {(obj, index)}")
+
+            def fake_bstr(obj, index):
+                self.assertEqual(index, 40)
+                inspected.append("framework")
+                return framework
+
+            # Map integer handles placed in c_void_p back to our sentinels.
+            def dispatch(obj, index, argtypes, *args):
+                key = getattr(obj, "value", obj)
+                mapped = {1: elem, 2: pat, 3: ranges, 4: item}.get(key, obj)
+                return fake_method(mapped, index, argtypes, *args)
+
+            encoded = text.encode("utf-16-le")
+            with patch.object(uia_win, "_method", side_effect=dispatch), \
+                 patch.object(uia_win, "_read_bstr", side_effect=fake_bstr), \
+                 patch.object(uia_win, "_release"), \
+                 patch.object(uia_win.oleaut32, "SysStringLen", return_value=len(text)), \
+                 patch.object(uia_win.oleaut32, "SysFreeString"), \
+                 patch.object(ctypes, "string_at", return_value=encoded):
+                return uia_win._read_with_automation(auto), inspected
+
+        # Chromium Document + non-empty ranges + empty text -> allow Ctrl+C fallback (handled=False).
+        self.assertEqual(simulate(count=1, text="", control_type=50030, framework="Chrome")[0], (None, False))
+        # Chromium Document + whitespace-only text -> allow Ctrl+C fallback.
+        self.assertEqual(simulate(count=1, text="\n ", control_type=50030, framework="Chrome")[0], (None, False))
+        # Chromium Document + count=0 (cleared selection) -> stay handled=True without querying extra props.
+        result, inspected = simulate(count=0, text="", control_type=50030, framework="Chrome")
+        self.assertEqual(result, (None, True))
+        self.assertEqual(inspected, [])
+        # Non-Chromium Document (e.g. Word/RichEdit/WPF) -> stay handled=True.
+        self.assertEqual(simulate(count=1, text="", control_type=50030, framework="Win32")[0], (None, True))
+        self.assertEqual(simulate(count=1, text="", control_type=50030, framework="WPF")[0], (None, True))
+        # Chromium Edit (<input>/<textarea>) empty caret -> stay handled=True.
+        self.assertEqual(simulate(count=1, text="", control_type=50004, framework="Chrome")[0], (None, True))
+        # Password field -> blocked immediately, stay handled=True.
+        result, inspected = simulate(is_password=True, count=1, text="", control_type=50030, framework="Chrome")
+        self.assertEqual(result, (None, True))
+        self.assertEqual(inspected, [])
+        # Normal non-empty Chromium Document selection -> returns text directly without extra queries.
+        result, inspected = simulate(count=1, text="Models", control_type=50030, framework="Chrome")
+        self.assertEqual(result, ("Models", True))
+        self.assertEqual(inspected, [])
+
     def test_automation_reader_recovers_after_worker_initialization_exception(self):
         from intext import uia_win
 

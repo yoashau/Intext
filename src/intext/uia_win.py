@@ -32,6 +32,8 @@ _CLSID_AUTOMATION = _guid("e22ad333-b25f-460c-83d0-0581107395c9")
 _IID_AUTOMATION2 = _guid("34723aff-0c9d-49d0-9896-7ab52df8cd8a")
 _IID_TEXT_PATTERN = _guid("32eba289-3583-42c9-9c59-3b6d9a1e9b6a")
 _TEXT_PATTERN_ID = 10014
+_DOCUMENT_CONTROL_TYPE = 50030
+_CHROMIUM_FRAMEWORKS = frozenset({"Chrome"})
 _NOT_SUPPORTED = 0x80040204
 _NO_INTERFACE = 0x80004002
 
@@ -62,6 +64,30 @@ def _release(obj) -> None:
 
 def _success(code: int) -> bool:
     return code >= 0
+
+
+def _read_bstr(obj, index: int) -> str | None:
+    value = ctypes.c_void_p()
+    try:
+        if not _success(_method(obj, index, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(value))):
+            return None
+        if not value:
+            return ""
+        length = oleaut32.SysStringLen(value)
+        return ctypes.string_at(value, length * 2).decode("utf-16-le", "surrogatepass")
+    finally:
+        if value:
+            oleaut32.SysFreeString(value)
+
+
+def _is_chromium_document(element) -> bool:
+    """True when element is a Chromium web document (Chrome/Edge/WebView2/Electron)."""
+    control_type = ctypes.c_int()
+    if not _success(_method(element, 21, [ctypes.POINTER(ctypes.c_int)], ctypes.byref(control_type))):
+        return False
+    if control_type.value != _DOCUMENT_CONTROL_TYPE:
+        return False
+    return _read_bstr(element, 40) in _CHROMIUM_FRAMEWORKS
 
 
 def _create_automation() -> ctypes.c_void_p | None:
@@ -151,7 +177,15 @@ def _read_with_automation(automation: ctypes.c_void_p) -> tuple[str | None, bool
                     oleaut32.SysFreeString(value)
                 _release(item)
         text = "\n".join(parts).strip()
-        return text or None, True
+        if text:
+            return text, True
+        # Chromium excludes aria-hidden="true" subtrees from the accessibility
+        # tree, so selecting visible aria-hidden text reports a range whose text
+        # is empty. Fall back to clipboard only for non-password Chromium documents
+        # that returned at least one selection range.
+        if count.value > 0 and _is_chromium_document(element):
+            return None, False
+        return None, True
     finally:
         for obj in (ranges, pattern, element):
             _release(obj)

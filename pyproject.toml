@@ -1,6 +1,6 @@
 [project]
 name = "intext"
-version = "0.2.7"
+version = "0.2.8"
 description = "Windows selection translator"
 requires-python = ">=3.11"
 dependencies = ["httpx[socks]>=0.28,<1"]
